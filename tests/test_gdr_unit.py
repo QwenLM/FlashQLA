@@ -220,6 +220,7 @@ CP_CACHE_CONFIGS = [
 
 
 @pytest.mark.gpu
+@pytest.mark.cp_intra
 @pytest.mark.parametrize(
     "batch_size, num_tokens, num_k_heads, num_v_heads, varlen, cu_seqlens_list",
     CP_CACHE_CONFIGS,

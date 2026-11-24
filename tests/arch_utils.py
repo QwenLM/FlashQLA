@@ -18,11 +18,14 @@ run, so tests and profiling stop hard-coding arch names:
 """
 from __future__ import annotations
 
+import os
+
 import torch
 
 GPU_AVAILABLE = torch.cuda.is_available()
 
 _COMPUTE_VERSION_TO_ARCH = {
+    "8.9": "SM89",
     "9.0": "SM90",
     "10.0": "SM100",
     "10.3": "SM103",
@@ -35,6 +38,9 @@ def detect_arch() -> str | None:
     """Return the arch tag (``"SM100"`` ...) or ``None`` when it cannot be determined."""
     if not GPU_AVAILABLE:
         return None
+    # Mirror the dispatcher's FLASH_QLA_FORCE_SM89 override (PPU M890P).
+    if os.environ.get("FLASH_QLA_FORCE_SM89", "0") == "1":
+        return "SM89"
     try:
         import tilelang.contrib.nvcc
 
@@ -47,6 +53,8 @@ def detect_arch() -> str | None:
 ARCH = detect_arch()
 
 ARCH_CAPS: dict[str, dict] = {
+    # PPU forced intra CP supports training; multi-card modes are not validated.
+    "SM89": dict(chunk_size=64, bwd=True, intra=True, inter=False, inter_intra=False),
     "SM90": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM100": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM103": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),

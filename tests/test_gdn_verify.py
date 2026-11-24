@@ -54,8 +54,20 @@ except ModuleNotFoundError:  # pragma: no cover
 
     pytest = _PytestShim()
 
-from flash_qla.ops.gated_delta_rule.chunk.blackwell import (
-    gdn_verify_fwd, gdn_reconstruct_state,
+try:
+    from flash_qla.ops.gated_delta_rule.chunk.blackwell import (
+        gdn_verify_fwd, gdn_reconstruct_state,
+    )
+except ImportError:  # pragma: no cover
+    gdn_verify_fwd = gdn_reconstruct_state = None
+
+from arch_utils import ARCH
+
+# The verify/reconstruct kernels are Blackwell-only; skip the whole module on
+# the ppu backend (SM89, PPU M890P) instead of failing at kernel launch.
+pytestmark = pytest.mark.skipif(
+    ARCH == "SM89" or gdn_verify_fwd is None,
+    reason="gdn_verify kernels are Blackwell-only (not available on sm89/PPU)",
 )
 
 # Geometry shared by the correctness cases and the speed benchmark.

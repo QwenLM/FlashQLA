@@ -395,8 +395,9 @@ def cp_preprocess_bwd(
 
     if fused_gdr_dh is None:
         raise NotImplementedError(
-            "Backward pass (CP) is not implemented for SM120 (Blackwell). "
-            "Only forward pass is supported on this architecture."
+            "Backward pass (CP) is not implemented for this architecture. "
+            "Run without CP (auto_cp=False / no cp_context), or use an arch "
+            "with CP backward support."
         )
 
     Hv = v.shape[2]

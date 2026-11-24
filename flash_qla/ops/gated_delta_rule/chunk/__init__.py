@@ -1,11 +1,16 @@
 # Copyright (c) 2026 The Qwen team, Alibaba Group.
 # Licensed under The MIT License [see LICENSE for details]
 
+import os
+
 import torch
 import tilelang
 
 from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
+
+# Escape hatch to run the ppu (PPU M890P / sm89-class) kernels on other GPUs.
+_FORCE_SM89 = os.environ.get("FLASH_QLA_FORCE_SM89", "0") == "1"
 
 # `aggregate_card_state` is only needed by combined inter+intra CP. SM90/SM100/SM103
 # use a dedicated forward h/M aggregation kernel
@@ -14,7 +19,16 @@ from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+# Auto intra-card CP is only enabled on arches whose CP backward (fused_gdr_dh) exists.
+SUPPORTS_AUTO_CP = True
+if _FORCE_SM89 or tilelang.contrib.nvcc.get_target_compute_version() == "8.9":
+    from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
+    from .ppu import fused_gdr_dh, aggregate_card_state
+    CHUNK_SIZE = 64
+    _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
+    SUPPORTS_AUTO_CP = False  # PPU auto CP needs a calibrated cost model.
+elif tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .hopper.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
@@ -33,7 +47,7 @@ elif tilelang.contrib.nvcc.get_target_compute_version() in ["12.0", "12.1"]:
     CHUNK_SIZE = 32
     _CP_SUPPORTS_SLOT_SCAN = False
 else:
-    raise ValueError(f"FlashQLA now support sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {tilelang.contrib.nvcc.get_target_compute_version()}")
+    raise ValueError(f"FlashQLA now support sm89, sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {tilelang.contrib.nvcc.get_target_compute_version()}")
 from .cp import (
     build_cp_context, cp_preprocess_fwd, cp_preprocess_bwd, FlashQLACPContext,
     _create_cu_seqlens,
@@ -52,7 +66,9 @@ def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
     backward, and the backward only ever holds the chunk-local cumsum, not the raw
     per-token gate. The gate-aware decision is opt-in through build_cp_context(g=...).
     """
-    enable_intra = auto_cp and k.shape[0] == 1
+    enable_intra = auto_cp and k.shape[0] == 1 and (
+        SUPPORTS_AUTO_CP or (force_intra_cp and fused_gdr_dh is not None)
+    )
     cu = cu_seqlens
     if enable_intra and cu is None:
         cu = _create_cu_seqlens(k.shape[0], k.shape[1], k.device.index)

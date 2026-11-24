@@ -565,7 +565,12 @@ def _heuristic_intra_cp(num_chunks: list[int], H: int,
 
     Be = sum(num_chunks) / max(num_chunks)
 
-    if ARCH in ("sm90", "sm120", "sm121"):
+    if ARCH == "sm89":
+        # No calibrated model / heuristic for the ppu backend yet, and its CP
+        # backward is unimplemented: never split by default. force_intra_cp can
+        # still enable the intra forward path for experiments.
+        use_cp = False
+    elif ARCH in ("sm90", "sm120", "sm121"):
         use_cp = Be * H <= 40 or (Be * H <= 56 and max(num_chunks) >= 128)
     elif ARCH in ("sm100", "sm103"):
         if is_train:
