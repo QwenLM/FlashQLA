@@ -279,7 +279,8 @@ OURS = "qla_dual"
 BASELINES = ("fla_kcp", "qla_inter", "naive_dual")
 
 
-def build_context(name: str, cu_g: torch.Tensor, *, num_v_heads: int, is_train: bool):
+def build_context(name: str, cu_g: torch.Tensor, *, num_v_heads: int, is_train: bool,
+                  force_intra_cp: bool = True):
     """The context each variant is measured on. Every variant is inter; the inter split
     derives each card's local view from the global ``cu_g``."""
     if name == "fla_kcp":
@@ -294,7 +295,7 @@ def build_context(name: str, cu_g: torch.Tensor, *, num_v_heads: int, is_train: 
         cu_g, group=dist.group.WORLD,
         enable_inter=True, enable_intra=True,
         num_v_heads=num_v_heads, is_train=is_train,
-        force_intra_cp=True,
+        force_intra_cp=force_intra_cp,
     )
 
 
@@ -408,7 +409,7 @@ def time_call(fn: Optional[Callable], warmup: int, repeats: int, backend: str) -
 def bench_config(cu_seqlens: List[int], h_qk: int, h_v: int, *, rank: int,
                  world_size: int, directions: Tuple[str, ...], warmup: int,
                  repeats: int, backend: str, swa_ratio: float, seed: int,
-                 is_train: bool) -> Dict[str, Dict[str, float]]:
+                 is_train: bool, force_intra_cp: bool = True) -> Dict[str, Dict[str, float]]:
     """Returns {variant: {"infer": ms, "train": ms, "tokens": n}} (worst-rank ms), timing
     only the requested ``directions``."""
     cleanup_cuda()
@@ -420,7 +421,8 @@ def bench_config(cu_seqlens: List[int], h_qk: int, h_v: int, *, rank: int,
     for name in VARIANT_NAMES:
         if name == "fla_kcp" and not HAS_FLA:
             continue
-        ctx = build_context(name, inputs["cu_g"], num_v_heads=h_v, is_train=is_train)
+        ctx = build_context(name, inputs["cu_g"], num_v_heads=h_v, is_train=is_train,
+                            force_intra_cp=force_intra_cp)
         # An inter+intra context whose intra split declined is measuring pure inter --
         # not the comparison this column claims. force_intra_cp=True prevents it, but
         # guard anyway.
@@ -527,7 +529,13 @@ def main():
                         help="event is safest with NCCL collectives inside the step")
     parser.add_argument("--swa-ratio", type=float, default=0.75)
     parser.add_argument("--seed", type=int, default=42)
+    parser.add_argument("--auto-intra-cp", action="store_true",
+                        help="use the calibrated auto intra-CP decision (default: forced intra)")
     args = parser.parse_args()
+
+    # Default keeps forced intra on every arch (unchanged); --auto-intra-cp opts into
+    # the calibrated decision for gate testing.
+    force_intra_cp = not args.auto_intra_cp
 
     # train adds the fwd+bwd (train) table on top of infer, and drives the intra decision's
     # cost regime.
@@ -549,7 +557,7 @@ def main():
         print(f"GPU: {gpu} x {world_size}   |   fla: {fla_ver}   |   "
               f"torch: {torch.__version__}   |   chunk_size: {CHUNK_SIZE}")
         print(f"Config: warmup={args.warmup} repeats={args.repeats} "
-              f"backend={args.backend} mode={args.mode}")
+              f"backend={args.backend} mode={args.mode} force_intra_cp={force_intra_cp}")
         print("=" * 120)
 
     models = MODEL_CONFIGS
@@ -578,6 +586,7 @@ def main():
                     world_size=world_size, directions=(direction,),
                     warmup=args.warmup, repeats=args.repeats, backend=args.backend,
                     swa_ratio=args.swa_ratio, seed=args.seed, is_train=is_train,
+                    force_intra_cp=force_intra_cp,
                 )
                 if rank == 0:
                     print_row(model, sl, res, direction)

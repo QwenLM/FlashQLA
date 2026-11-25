@@ -27,7 +27,7 @@ def test_dispatch_sm89():
 
     assert CHUNK_SIZE == 64
     assert chunk_mod.CHUNK_SIZE == 64
-    assert chunk_mod.SUPPORTS_AUTO_CP is False
+    assert chunk_mod.SUPPORTS_AUTO_CP is True  # calibrated sm89 auto-CP model
     assert chunk_mod.fused_gdr_dh.__module__.endswith("ppu.cp_bwd")
     assert chunk_mod.aggregate_card_state is None
     assert chunk_mod.fused_gdr_fwd.__module__.endswith("ppu.fused_fwd")
@@ -47,22 +47,33 @@ def test_dispatch_sm89():
 
 
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
-def test_auto_cp_disabled(varlen):
-    """Default auto CP stays off; forcing CP must split long sequences."""
+def test_auto_cp_calibrated(varlen):
+    """Auto CP follows the fitted sm89 latency model: small-H long single-seq
+    training splits (CP fills waves), large-H short inference stays off (natural
+    parallelism already saturates the CUs); forcing always splits."""
     from flash_qla.ops.gated_delta_rule.chunk import _auto_intra_cp_context
 
+    def cu_for(T):
+        return torch.tensor([0, T], dtype=torch.int32, device=DEVICE) if varlen else None
+
+    # H=4, long single seq: under-fills the CUs -> auto CP on.
     T = 16384
-    cu = None
-    if varlen:
-        cu = torch.tensor([0, T], dtype=torch.int32, device=DEVICE)
-    k = torch.randn(1, T, 4, HEAD_DIM_K, dtype=torch.bfloat16, device=DEVICE)
-    v = torch.randn(1, T, 4, HEAD_DIM_V, dtype=torch.bfloat16, device=DEVICE)
-    for force in (False, True):
-        ctx = _auto_intra_cp_context(
-            k, v, cu, auto_cp=True, is_train=True, force_intra_cp=force,
-        )
-        assert ctx.is_intra == force
-        assert not ctx.is_inter
+    k4 = torch.randn(1, T, 4, HEAD_DIM_K, dtype=torch.bfloat16, device=DEVICE)
+    v4 = torch.randn(1, T, 4, HEAD_DIM_V, dtype=torch.bfloat16, device=DEVICE)
+    ctx = _auto_intra_cp_context(k4, v4, cu_for(T), auto_cp=True, is_train=True, force_intra_cp=False)
+    assert ctx.is_intra and not ctx.is_inter
+    # H=32, short single seq inference: Be*H saturates the CUs -> auto CP off.
+    T = 2048
+    k32 = torch.randn(1, T, 32, HEAD_DIM_K, dtype=torch.bfloat16, device=DEVICE)
+    v32 = torch.randn(1, T, 32, HEAD_DIM_V, dtype=torch.bfloat16, device=DEVICE)
+    ctx = _auto_intra_cp_context(k32, v32, cu_for(T), auto_cp=True, is_train=False, force_intra_cp=False)
+    assert not ctx.is_intra and not ctx.is_inter
+    # forcing splits regardless of the model verdict.
+    T = 16384
+    k32 = torch.randn(1, T, 32, HEAD_DIM_K, dtype=torch.bfloat16, device=DEVICE)
+    v32 = torch.randn(1, T, 32, HEAD_DIM_V, dtype=torch.bfloat16, device=DEVICE)
+    ctx = _auto_intra_cp_context(k32, v32, cu_for(T), auto_cp=True, is_train=True, force_intra_cp=True)
+    assert ctx.is_intra and not ctx.is_inter
 
 
 def test_explicit_intra_cp_training():

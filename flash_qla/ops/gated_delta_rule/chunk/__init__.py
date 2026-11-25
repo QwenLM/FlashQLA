@@ -27,7 +27,7 @@ if _FORCE_SM89 or tilelang.contrib.nvcc.get_target_compute_version() == "8.9":
     from .ppu import fused_gdr_dh, aggregate_card_state
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
-    SUPPORTS_AUTO_CP = False  # PPU auto CP needs a calibrated cost model.
+    SUPPORTS_AUTO_CP = True  # auto intra-CP uses the calibrated sm89 heuristic.
 elif tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
