@@ -4,5 +4,9 @@
 import torch
 
 
+def is_zhenwu_m890p(device) -> bool:
+    return torch.cuda.get_device_name(device) == "ZW-M890P"
+
+
 def should_enable_aiu(jit, device) -> bool:
-    return jit.target == "auto" and torch.cuda.get_device_name(device) == "ZW-M890P"
+    return jit.target == "auto" and is_zhenwu_m890p(device)

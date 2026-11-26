@@ -9,7 +9,7 @@ import tilelang.language as T
 
 from flash_qla.utils import prepare_chunk_indices
 
-from .utils import should_enable_aiu
+from .utils import is_zhenwu_m890p, should_enable_aiu
 
 
 @tilelang.jit(
@@ -29,6 +29,7 @@ def tilelang_kkt_solve(
     seqlen_dtype,
     is_varlen,
     enable_aiu=False,
+    native_m16n16k16=True,
 ):
     data_batch_size = T.dynamic("data_batch_size")
     real_batch_size = T.dynamic("real_batch_size")
@@ -156,6 +157,7 @@ def tilelang_kkt_solve(
         # First level 2x16x16: X10 = -(X11 @ L10) @ X00 via m16n16k16 MMA.
         # One warp per block pair; the accumulator layout doubles as the next
         # A operand, so the intermediate stays in registers (fp16 cast).
+        # Non-PPU: m16n16k16 -> two m16n8k16 sharing A (offset 4 = 2nd N half).
         if thread_idx < 64:
             lane = thread_idx % 32
             pair = thread_idx // 32
@@ -171,10 +173,20 @@ def tilelang_kkt_solve(
                     j_t = lane // 4 + j_n * 8
                     b_local[j_n * 4 + j_v] = a_shared[hi + j_s, lo + j_t]
             T.clear(c_local)
-            T.ptx_mma("float32", "m16n16k16", "row", "col",
-                      "fp16", "fp16", "fp32",
-                      a_local.data, 0, b_local.data, 0,
-                      c_local.data, 0, T.bool(False))
+            if native_m16n16k16:
+                T.ptx_mma("float32", "m16n16k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 0,
+                          c_local.data, 0, T.bool(False))
+            else:
+                T.ptx_mma("float32", "m16n8k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 0,
+                          c_local.data, 0, T.bool(False))
+                T.ptx_mma("float32", "m16n8k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 4,
+                          c_local.data, 4, T.bool(False))
             for j_v in T.unroll(8):
                 a_local[j_v] = -c_local[j_v]
             for j_n in T.unroll(2):
@@ -183,10 +195,20 @@ def tilelang_kkt_solve(
                     j_t = lane // 4 + j_n * 8
                     b_local[j_n * 4 + j_v] = a_shared[lo + j_s, lo + j_t]
             T.clear(c_local)
-            T.ptx_mma("float32", "m16n16k16", "row", "col",
-                      "fp16", "fp16", "fp32",
-                      a_local.data, 0, b_local.data, 0,
-                      c_local.data, 0, T.bool(False))
+            if native_m16n16k16:
+                T.ptx_mma("float32", "m16n16k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 0,
+                          c_local.data, 0, T.bool(False))
+            else:
+                T.ptx_mma("float32", "m16n8k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 0,
+                          c_local.data, 0, T.bool(False))
+                T.ptx_mma("float32", "m16n8k16", "row", "col",
+                          "fp16", "fp16", "fp32",
+                          a_local.data, 0, b_local.data, 4,
+                          c_local.data, 4, T.bool(False))
             for j_n in T.unroll(2):
                 for j_v in T.unroll(4):
                     j_s = lane // 4 + 8 * (j_v % 4 // 2)
@@ -342,6 +364,7 @@ def kkt_solve(
         is_varlen=is_varlen,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_kkt_solve, k.device),
+        native_m16n16k16=is_zhenwu_m890p(k.device),
     )
     if is_varlen:
         tilelang_kkt_solve_kernel(k, b, cu_seqlens, chunk_indices, a)
