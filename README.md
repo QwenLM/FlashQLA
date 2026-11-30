@@ -30,7 +30,7 @@ Key features:
 Requirements:
 
 - SM90, SM100, SM103, SM120 or SM121
-- CUDA 12.8 or above
+- CUDA 12.8 or above (CUDA 13.0 or above for SM121)
 - PyTorch 2.8 or above
 
 To install:
