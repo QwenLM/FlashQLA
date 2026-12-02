@@ -51,7 +51,7 @@ ARCH_CAPS: dict[str, dict] = {
     "SM100": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM103": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM120": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM121": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=False),
+    "SM121": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True),
 }
 
 # Used when the arch is unknown (no GPU / detection failed). Everything is off, so
