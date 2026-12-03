@@ -63,6 +63,27 @@ def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
     )
 
 
+def _num_seqs_sharing_initial_state(initial_state, k, cp_context) -> int:
+    """The number of sequences that start from `initial_state` when it is one state
+    shared by several sequences, else 0.
+
+    The non-CP forward kernel reads a shared state in place. Everything else indexes
+    one initial state per sequence, so the callers below expand it for those paths."""
+    if initial_state is None or initial_state.shape[0] != 1:
+        return 0
+    if cp_context.is_zigzag:
+        return 0  # one initial state per document, folded by the CP preprocessing
+    num_seqs = cp_context.num_seqs if cp_context.cu_seqlens is not None else k.shape[0]
+    if num_seqs <= 1:
+        return 0
+    if cp_context.is_inter:
+        raise ValueError(
+            "A shared initial state is not supported with inter-card CP: "
+            f"pass one initial state per local sequence, i.e., {num_seqs}."
+        )
+    return num_seqs
+
+
 def chunk_gated_delta_rule_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -87,6 +108,11 @@ def chunk_gated_delta_rule_fwd(
         cp_context = _auto_intra_cp_context(
             k, v, cu_seqlens, auto_cp, is_train,
         )
+
+    num_sharing_seqs = _num_seqs_sharing_initial_state(initial_state, k, cp_context)
+    if num_sharing_seqs and cp_context.is_intra:
+        # The CP correction reads one initial state per sequence.
+        initial_state = initial_state.expand(num_sharing_seqs, -1, -1, -1).contiguous()
 
     g = chunk_local_cumsum(
         g=g,
@@ -158,6 +184,12 @@ def chunk_gated_delta_rule_bwd(
             k, v, cu_seqlens, auto_cp, is_train=True,
         )
 
+    num_sharing_seqs = _num_seqs_sharing_initial_state(initial_state, k, cp_context)
+    if num_sharing_seqs:
+        # The backward kernels read one initial state per sequence and return one
+        # gradient per sequence; the shared state's gradient is their sum (below).
+        initial_state = initial_state.expand(num_sharing_seqs, -1, -1, -1).contiguous()
+
     h0, dht = cp_preprocess_bwd(
         cp_context, q=q, k=k, v=v, a=A, g=g, beta=beta, do=do, dht=dht, scale=scale,
         initial_state=initial_state,
@@ -195,6 +227,8 @@ def chunk_gated_delta_rule_bwd(
             dh0 = dh0[cp_context.seq_map_r2c[:-1].long()]
         if cp_context.is_inter and not cp_context.is_first_rank:
             dh0[0] = 0
+        if num_sharing_seqs:
+            dh0 = dh0.sum(dim=0, keepdim=True)
 
     Hg, H = k.shape[-2], v.shape[-2]
     if Hg < H:
@@ -360,6 +394,9 @@ def chunk_gated_delta_rule(
         initial_state (Optional[torch.Tensor]):
             Initial state of shape `[N, HV, K, V]` for `N` input sequences.
             For equal-length input sequences, `N` equals the batch size `B`.
+            A state of shape `[1, HV, K, V]` is shared: every sequence starts from it,
+            and the forward kernel reads it in place instead of needing a copy per
+            sequence (not supported with inter-card CP).
             Default: `None`.
         output_final_state (Optional[bool]):
             Whether to output the final state of shape `[N, HV, K, V]`. Default: `False`.
@@ -443,9 +480,9 @@ def chunk_gated_delta_rule(
                 f"The batch size is expected to be 1 rather than {q.shape[0]} when using `cu_seqlens`."
                 f"Please flatten variable-length inputs before processing."
             )
-        if initial_state is not None and initial_state.shape[0] != len(cu_seqlens) - 1:
+        if initial_state is not None and initial_state.shape[0] not in (1, len(cu_seqlens) - 1):
             raise ValueError(
-                f"The number of initial states is expected to be equal to the number of input sequences, "
+                f"The number of initial states is expected to be 1 (shared) or the number of input sequences, "
                 f"i.e., {len(cu_seqlens) - 1} rather than {initial_state.shape[0]}."
             )
 
