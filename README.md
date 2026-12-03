@@ -103,10 +103,34 @@ dq, dk, dv, db, dg, dh0 = chunk_gated_delta_rule_bwd(
 )
 ```
 
+### KDA (per-channel gate)
+
+`chunk_kda` runs Kimi Delta Attention (the delta rule with a per-channel decay `g` of shape `[B, T, H_v, K]`) forward and backward on Hopper (SM90), `K == V` in {128, 256}, dense or variable-length:
+
+```python
+from flash_qla import chunk_kda
+
+o, final_state = chunk_kda(
+    q=q,          # [B, T, H_q, K]
+    k=k,          # [B, T, H_q, K]
+    v=v,          # [B, T, H_v, V]
+    g=g,          # [B, T, H_v, K], log decay (<= 0)
+    beta=beta,    # [B, T, H_v]
+    initial_state=initial_state,   # optional, [N, H_v, K, V] float32
+    output_final_state=True,
+    use_qk_l2norm_in_kernel=True,
+    cu_seqlens=cu_seqlens,         # optional, for variable-length sequences
+    safe_gate=False,               # True if every log gate is in [-5, 0]: faster diagonal blocks
+)
+```
+
+Per-token log gates below `-10` are clamped inside the 8x8 diagonal sub-blocks of the intra-chunk matrices (absolute error below `e^-10` per intra-chunk weight); for gates in `[-10, 0]` the result is exact. See `flash_qla/ops/kda/chunk/__init__.py`.
+
 ## Tests
 
 ```bash
 python -m pytest tests/test_gdr_unit.py -v
+python -m pytest tests/test_kda_unit.py -v
 ```
 
 ## Profiling
