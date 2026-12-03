@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import functools
+import threading
 from dataclasses import dataclass
 from typing import Any, TYPE_CHECKING
 from collections.abc import Callable
@@ -52,6 +53,9 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
     cache_entries = []
     cache_size = 4
     dynamic_cache_size = 0
+    # Guards the three variables above: a lookup reorders the entries and an insert
+    # evicts, and neither is atomic when threads share the decorated function.
+    lock = threading.Lock()
 
     @functools.wraps(fn)
     def wrapper(*args: Any, **kwargs: Any) -> Any:
@@ -59,46 +63,50 @@ def tensor_cache(fn: Callable[..., torch.Tensor]) -> Callable[..., torch.Tensor]
         assert torch.cuda.is_available()
         is_capturing = torch.cuda.is_current_stream_capturing()
 
-        for i, entry in enumerate(cache_entries):
-            last_args, last_kwargs, last_result, is_static = entry
-            if len(args) == len(last_args) and len(kwargs) == len(last_kwargs):
-                if all(_same_key(a, b) for a, b in zip(args, last_args)) and all(
-                    k in last_kwargs and _same_key(v, last_kwargs[k])
-                    for k, v in kwargs.items()
-                ):
-                    if is_capturing and not is_static:
-                        cache_entries[i] = (
-                            last_args,
-                            last_kwargs,
-                            last_result,
-                            True,
-                        )
-                        dynamic_cache_size -= 1
-                    elif not is_static:
-                        cache_entries = (
-                            cache_entries[:i]
-                            + cache_entries[i + 1 :]
-                            + [entry]
-                        )
-                    return last_result
+        with lock:
+            for i, entry in enumerate(cache_entries):
+                last_args, last_kwargs, last_result, is_static = entry
+                if len(args) == len(last_args) and len(kwargs) == len(last_kwargs):
+                    if all(_same_key(a, b) for a, b in zip(args, last_args)) and all(
+                        k in last_kwargs and _same_key(v, last_kwargs[k])
+                        for k, v in kwargs.items()
+                    ):
+                        if is_capturing and not is_static:
+                            cache_entries[i] = (
+                                last_args,
+                                last_kwargs,
+                                last_result,
+                                True,
+                            )
+                            dynamic_cache_size -= 1
+                        elif not is_static:
+                            cache_entries = (
+                                cache_entries[:i]
+                                + cache_entries[i + 1 :]
+                                + [entry]
+                            )
+                        return last_result
 
         assert not is_capturing, (
             f"FLA tensor_cache miss during CUDA graph capture: {fn.__name__}"
         )
+        # Not under the lock: `fn` may be slow, and may call other cached functions.
+        # Threads that miss on the same key each compute and insert the result.
         result = fn(*args, **kwargs)
 
-        if dynamic_cache_size >= cache_size:
-            while cache_entries:
-                entry = cache_entries[0]
-                cache_entries = cache_entries[1:]
-                if entry[3]:
-                    cache_entries.append(entry)
-                else:
-                    dynamic_cache_size -= 1
-                    break
+        with lock:
+            if dynamic_cache_size >= cache_size:
+                while cache_entries:
+                    entry = cache_entries[0]
+                    cache_entries = cache_entries[1:]
+                    if entry[3]:
+                        cache_entries.append(entry)
+                    else:
+                        dynamic_cache_size -= 1
+                        break
 
-        cache_entries.append((args, kwargs, result, False))
-        dynamic_cache_size += 1
+            cache_entries.append((args, kwargs, result, False))
+            dynamic_cache_size += 1
         return result
 
     return wrapper
