@@ -23,8 +23,6 @@ if TYPE_CHECKING:
 
 ARCH = current_arch()
 
-MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
-
 
 @dataclass
 class FlashQLACPContext:
@@ -547,13 +545,13 @@ AUTOCP_MODEL = is_calibrated(ARCH)
 
 
 def _heuristic_intra_cp(num_chunks: list[int], H: int,
-                        is_train: bool) -> tuple[bool, int]:
+                        is_train: bool, P: int) -> tuple[bool, int]:
     # Latency model: T = a·L_cp + b·(B·H·Lc/P) / L_cp + c
-    # Minimizing T yields the theoretical optimum: L_cp* ∝ √(B·H·Lc / P), where P = MULTI_PROCESSOR_COUNT, L_cp = max_local_chunks
+    # Minimizing T yields the theoretical optimum: L_cp* ∝ √(B·H·Lc / P), where P = the device's SM count, L_cp = max_local_chunks
     # Scaled by empirical factor (3) and aligned to the nearest power of 2 for optimal SM scheduling & memory alignment.
 
     max_local_chunks = 2 ** round(
-        math.log2(math.sqrt(H * sum(num_chunks) / MULTI_PROCESSOR_COUNT) * 3)
+        math.log2(math.sqrt(H * sum(num_chunks) / P) * 3)
     )
 
     # Set min to 4 to ensure multi-stage pipelining in fused_gdr;
@@ -659,11 +657,17 @@ def _calc_intra_cp_seqs(
     seqlens = [raw_cu_seqlens_list[i + 1] - raw_cu_seqlens_list[i]
                for i in range(len(raw_cu_seqlens_list) - 1)]
     num_chunks = [tilelang.cdiv(x, chunk_size) for x in seqlens]
+    # The SM count of the device the sequences are on (the current device for
+    # host-side `cu_seqlens`), read here rather than once at import.
+    device = raw_cu_seqlens.device
+    num_sms = torch.cuda.get_device_properties(
+        device if device.type == "cuda" else None
+    ).multi_processor_count
 
     if AUTOCP_MODEL:
         use_cp, max_local_chunks = autocp_decide(
             num_chunks=num_chunks, num_v_heads=num_v_heads,
-            P=MULTI_PROCESSOR_COUNT, chunk=chunk_size, is_train=is_train, g=g,
+            P=num_sms, chunk=chunk_size, is_train=is_train, g=g,
         )
     else:
         warnings.warn(
@@ -673,13 +677,13 @@ def _calc_intra_cp_seqs(
             RuntimeWarning, stacklevel=2,
         )
         use_cp, max_local_chunks = _heuristic_intra_cp(
-            num_chunks, num_v_heads, is_train)
+            num_chunks, num_v_heads, is_train, num_sms)
 
     if force_intra_cp and not use_cp:
         use_cp = True
         if max_local_chunks is None:
             _, max_local_chunks = _heuristic_intra_cp(
-                num_chunks, num_v_heads, is_train)
+                num_chunks, num_v_heads, is_train, num_sms)
 
     if not use_cp:
         return FlashQLACPContext(is_intra=False, cu_seqlens=raw_cu_seqlens)
