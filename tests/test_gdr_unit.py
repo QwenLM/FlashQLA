@@ -379,3 +379,212 @@ def test_bwd_deterministic(
         assert_relative(db_i, db_ref, f"db iter {i}")
         if dht_ref is not None:
             assert_relative(dh0_i, dh0_ref, f"dh0 iter {i}")
+
+
+# ---------------------------------------------------------------------------
+# Shared initial state
+# ---------------------------------------------------------------------------
+# One [1, Hv, K, V] initial state that every sequence starts from must behave exactly
+# like the same state repeated once per sequence.
+
+# (B, T, Hk, Hv, cu_seqlens, force_intra_cp)
+SHARED_H0_CONFIGS = [
+    pytest.param(3, 200, 4, 8, None, False, id="dense-B3"),
+    pytest.param(1, 300, 4, 8, [0, 64, 129, 300], False, id="vl-3seq"),
+    pytest.param(1, 8192, 4, 4, [0, 2048, 4096, 6144, 8192], True, id="vl-intra-cp"),
+]
+
+
+def _shared_h0_inputs(batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list,
+                      state_v_first):
+    q, k, v, g, beta, do, _, _, h0, dht, cu_seqlens, _ = make_inputs(
+        batch_size, num_tokens, num_k_heads, num_v_heads,
+        cu_seqlens_list is not None, cu_seqlens_list, True, state_v_first,
+    )
+    return q, k, v, g, beta, do, h0[:1].clone(), h0.shape[0], dht, cu_seqlens
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp",
+    SHARED_H0_CONFIGS,
+)
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+def test_fwd_shared_initial_state(
+    batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp,
+    state_v_first,
+):
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, _, shared, num_seqs, _, cu_seqlens = _shared_h0_inputs(
+        batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, state_v_first,
+    )
+    kwargs = dict(
+        output_final_state=True, cu_seqlens=cu_seqlens, state_v_first=state_v_first,
+        auto_cp=force_intra_cp, force_intra_cp=force_intra_cp,
+    )
+    with torch.no_grad():
+        o_ref, s_ref = chunk_gated_delta_rule(
+            q, k, v, g, beta,
+            initial_state=shared.expand(num_seqs, -1, -1, -1).contiguous(), **kwargs,
+        )
+        o, s = chunk_gated_delta_rule(q, k, v, g, beta, initial_state=shared, **kwargs)
+
+    assert s.shape == s_ref.shape
+    assert torch.equal(o, o_ref)
+    assert torch.equal(s, s_ref)
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+@pytest.mark.parametrize(
+    "batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp",
+    SHARED_H0_CONFIGS,
+)
+def test_bwd_shared_initial_state(
+    batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp,
+):
+    """The gradient of a shared initial state is the sum of the gradients the
+    sequences would give their own copies of it."""
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, do, shared, num_seqs, dht, cu_seqlens = _shared_h0_inputs(
+        batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, False,
+    )
+
+    def grads(initial_state):
+        inputs = [t.clone().requires_grad_() for t in (q, k, v, g, beta, initial_state)]
+        o, s = chunk_gated_delta_rule(
+            *inputs[:5], initial_state=inputs[5], output_final_state=True,
+            cu_seqlens=cu_seqlens, auto_cp=force_intra_cp, force_intra_cp=force_intra_cp,
+        )
+        return torch.autograd.grad((o, s), inputs, (do, dht))
+
+    *d_ref, dh0_ref = grads(shared.expand(num_seqs, -1, -1, -1).contiguous())
+    *d, dh0 = grads(shared)
+
+    assert dh0.shape == shared.shape
+    assert_relative(dh0, dh0_ref.sum(dim=0, keepdim=True), "dh0")
+    for name, actual, expected in zip(("dq", "dk", "dv", "dg", "db"), d, d_ref):
+        assert_relative(actual, expected, name)
+
+
+@pytest.mark.gpu
+def test_initial_state_count_mismatch():
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, _, _, _, h0, _, cu_seqlens, _ = make_inputs(
+        1, 300, 4, 8, True, [0, 64, 129, 300], True, False,
+    )
+    with torch.no_grad(), pytest.raises(ValueError, match="1 \\(shared\\) or the number"):
+        chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=h0[:2].contiguous(), cu_seqlens=cu_seqlens,
+        )
+
+
+@pytest.mark.gpu
+def test_shared_initial_state_rejected_with_inter_cp():
+    from flash_qla.ops.gated_delta_rule.chunk import (
+        FlashQLACPContext, chunk_gated_delta_rule_fwd,
+    )
+
+    q, k, v, g, beta, _, _, _, h0, _, cu_seqlens, scale = make_inputs(
+        1, 300, 4, 8, True, [0, 64, 129, 300], True, False,
+    )
+    # An inter-card context is enough: the check runs before any kernel or communication.
+    cp_context = FlashQLACPContext(is_inter=True, cu_seqlens=cu_seqlens)
+    with pytest.raises(ValueError, match="inter-card CP"):
+        chunk_gated_delta_rule_fwd(
+            q, k, v, g, beta, scale, h0[:1].contiguous(), cu_seqlens,
+            cp_context=cp_context,
+        )
+
+
+# ---------------------------------------------------------------------------
+# final_state_out
+# ---------------------------------------------------------------------------
+
+# (B, T, Hk, Hv, cu_seqlens, force_intra_cp)
+FINAL_STATE_OUT_CONFIGS = [
+    pytest.param(2, 200, 4, 8, None, False, id="dense-B2"),
+    pytest.param(1, 300, 4, 8, [0, 64, 129, 300], False, id="vl-3seq"),
+    pytest.param(1, 8192, 4, 4, [0, 2048, 4096, 6144, 8192], True, id="vl-intra-cp"),
+]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp",
+    FINAL_STATE_OUT_CONFIGS,
+)
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+@pytest.mark.parametrize("in_place", [False, True], ids=["buffer", "in_place"])
+@pytest.mark.parametrize("grad_mode", [torch.enable_grad, torch.no_grad, torch.inference_mode],
+                         ids=["grad_enabled", "no_grad", "inference_mode"])
+def test_final_state_out(
+    batch_size, num_tokens, num_k_heads, num_v_heads, cu_seqlens_list, force_intra_cp,
+    state_v_first, in_place, grad_mode,
+):
+    """final_state_out receives exactly the final state the forward returns without
+    it, also when it is the initial state's own buffer."""
+    from flash_qla import chunk_gated_delta_rule
+
+    with grad_mode():
+        q, k, v, g, beta, _, _, _, h0, _, cu_seqlens, _ = make_inputs(
+            batch_size, num_tokens, num_k_heads, num_v_heads,
+            cu_seqlens_list is not None, cu_seqlens_list, True, state_v_first,
+        )
+        kwargs = dict(
+            cu_seqlens=cu_seqlens, state_v_first=state_v_first,
+            auto_cp=force_intra_cp, force_intra_cp=force_intra_cp,
+        )
+        o_ref, s_ref = chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=h0.clone(), output_final_state=True, **kwargs,
+        )
+        h0_in = h0.clone()
+        out = h0_in if in_place else torch.empty_like(h0)
+        o, s = chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=h0_in, final_state_out=out, **kwargs,
+        )
+
+    assert s is out
+    assert torch.equal(o, o_ref)
+    assert torch.equal(out, s_ref)
+    if not in_place:
+        assert torch.equal(h0_in, h0)
+
+
+@pytest.mark.gpu
+def test_final_state_out_validation():
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, _, _, _, h0, _, cu_seqlens, _ = make_inputs(
+        1, 300, 4, 8, True, [0, 64, 129, 300], True, False,
+    )
+
+    def run(initial_state, final_state_out, **kwargs):
+        return chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=initial_state,
+            final_state_out=final_state_out, cu_seqlens=cu_seqlens, auto_cp=False, **kwargs,
+        )
+
+    with torch.no_grad():
+        # One shared initial state inside the buffer: the first sequence to finish
+        # would overwrite it under the others.
+        out = h0.clone()
+        with pytest.raises(ValueError, match="shared initial state"):
+            run(out[1:2], out)
+        # Sequence i would overwrite the initial state of sequence i - 1.
+        buffer = torch.cat([h0, h0[:1]])
+        with pytest.raises(ValueError, match="partially overlap"):
+            run(buffer[1:], buffer[:-1])
+        with pytest.raises(ValueError, match="shape"):
+            run(h0, torch.empty_like(h0[:2]))
+        with pytest.raises(ValueError, match="float32"):
+            run(h0, torch.empty_like(h0, dtype=torch.bfloat16))
+        with pytest.raises(ValueError, match="contiguous"):
+            run(h0, torch.empty_like(torch.cat([h0, h0]))[::2])
+
+    # Like `out=`, no automatic differentiation.
+    with pytest.raises(ValueError, match="automatic differentiation"):
+        run(h0.clone().requires_grad_(), torch.empty_like(h0))

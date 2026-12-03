@@ -6,6 +6,7 @@ import tilelang
 import tilelang.language as T
 
 from flash_qla.utils import prepare_chunk_offsets
+from flash_qla.utils.state import final_state_buffer
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
@@ -43,6 +44,7 @@ def tilelang_fused_chunk_gdr_fwd(
     is_cp,
     state_v_first,
     block_DV=128,
+    shared_initial_state=False,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -76,10 +78,12 @@ def tilelang_fused_chunk_gdr_fwd(
             if state_v_first
             else (batch_size, num_chunks, H, DK, DV)
         )
+    # shared_initial_state: h0 holds one state that every sequence starts from.
+    h0_batch_size = 1 if shared_initial_state else batch_size
     h0_shape = (
-        (batch_size, H, DV, DK)
+        (h0_batch_size, H, DV, DK)
         if state_v_first
-        else (batch_size, H, DK, DV)
+        else (h0_batch_size, H, DK, DV)
     )
     ht_shape = (
         (raw_batch_size, H, DV, DK)
@@ -199,12 +203,12 @@ def tilelang_fused_chunk_gdr_fwd(
                 if use_initial_state:
                     if state_v_first:
                         T.copy(
-                            h0[bb, bh, DV_start:DV_end, 0:DK],
+                            h0[0 if shared_initial_state else bb, bh, DV_start:DV_end, 0:DK],
                             h_fragment,
                         )
                     else:
                         T.copy(
-                            h0[bb, bh, 0:DK, DV_start:DV_end],
+                            h0[0 if shared_initial_state else bb, bh, 0:DK, DV_start:DV_end],
                             h_fragment,
                         )
                 else:
@@ -654,6 +658,7 @@ def fused_gdr_fwd(
     cp_seq_map: torch.LongTensor | None = None,
     raw_cu_seqlens: torch.LongTensor | None = None,
     state_v_first: bool = False,
+    final_state_out: torch.Tensor | None = None,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -661,7 +666,7 @@ def fused_gdr_fwd(
     scale = scale or K ** (-0.5)
     assert K == V == 128
     assert chunk_size == 64
-    output_final_state = output_final_state or False
+    output_final_state = output_final_state or final_state_out is not None
     output_h = output_h or False
     output_o = output_o if output_o is not None else True
 
@@ -691,6 +696,9 @@ def fused_gdr_fwd(
         is_cp = True
 
     use_initial_state = initial_state is not None
+    shared_initial_state = (
+        use_initial_state and real_batch_size > 1 and initial_state.shape[0] == 1
+    )
     if initial_state is None:
         initial_state = torch.empty(
             (real_batch_size, H, V, K)
@@ -710,20 +718,20 @@ def fused_gdr_fwd(
         raw_cu_seqlens = torch.empty(
             (real_batch_size + 1,), dtype=seqlen_dtype, device=k.device
         )
-        final_state = torch.empty(
+        final_state = final_state_buffer(
+            final_state_out,
             (real_batch_size, H, V, K)
             if state_v_first
             else (real_batch_size, H, K, V),
-            dtype=torch.float32,
-            device=k.device,
+            k.device,
         )
     else:
-        final_state = torch.empty(
+        final_state = final_state_buffer(
+            final_state_out,
             (raw_cu_seqlens.shape[0] - 1, H, V, K)
             if state_v_first
             else (raw_cu_seqlens.shape[0] - 1, H, K, V),
-            dtype=torch.float32,
-            device=k.device,
+            k.device,
         )
     o = torch.empty_like(v)
 
@@ -759,6 +767,7 @@ def fused_gdr_fwd(
         is_cp=is_cp,
         state_v_first=state_v_first,
         block_DV=block_DV,
+        shared_initial_state=shared_initial_state,
     )
     tilelang_fused_chunk_gdr_fwd_kernel(
         q,
