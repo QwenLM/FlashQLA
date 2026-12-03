@@ -8,8 +8,8 @@ import tilelang.language as T
 from flash_qla.utils import prepare_chunk_offsets
 
 
-MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
-TARGET_NUM_CTAS = int(MULTI_PROCESSOR_COUNT * 0.7)
+def _target_num_ctas(device: torch.device) -> int:
+    return int(torch.cuda.get_device_properties(device).multi_processor_count * 0.7)
 
 
 @tilelang.jit(
@@ -728,9 +728,10 @@ def fused_gdr_fwd(
     o = torch.empty_like(v)
 
     grid_size = real_batch_size * H
-    if grid_size >= TARGET_NUM_CTAS:
+    target_num_ctas = _target_num_ctas(k.device)
+    if grid_size >= target_num_ctas:
         block_DV = 128
-    elif grid_size * 2 >= TARGET_NUM_CTAS:
+    elif grid_size * 2 >= target_num_ctas:
         block_DV = 64
     else:
         block_DV = 32
