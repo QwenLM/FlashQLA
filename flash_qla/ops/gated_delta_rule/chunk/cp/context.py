@@ -71,6 +71,7 @@ class FlashQLACPContext:
     intra_cp_cu_seqlens: torch.Tensor | None = None
     intra_cp_cu_seqlens_cpu: torch.Tensor | None = None
     seq_map_r2c: torch.Tensor | None = None
+    seq_map_r2c_long: torch.Tensor | None = None
     seq_map_c2r: torch.Tensor | None = None
     ht_mask: torch.Tensor | None = None
     ht_mask_bwd: torch.Tensor | None = None
@@ -111,6 +112,9 @@ class FlashQLACPContext:
             )
             copied.intra_cp_cu_seqlens_cpu = self.intra_cp_cu_seqlens_cpu
             copied.seq_map_r2c = self.seq_map_r2c.clone() if self.seq_map_r2c is not None else None
+            copied.seq_map_r2c_long = (
+                self.seq_map_r2c_long.clone() if self.seq_map_r2c_long is not None else None
+            )
             copied.seq_map_c2r = self.seq_map_c2r.clone() if self.seq_map_c2r is not None else None
             copied.ht_mask = self.ht_mask.clone() if self.ht_mask is not None else None
             copied.ht_mask_bwd = self.ht_mask_bwd.clone() if self.ht_mask_bwd is not None else None
@@ -335,6 +339,7 @@ def _build_cp_context_impl(
             intra_cp_cu_seqlens=intra_ctx.intra_cp_cu_seqlens,
             intra_cp_cu_seqlens_cpu=intra_ctx.intra_cp_cu_seqlens_cpu,
             seq_map_r2c=intra_ctx.seq_map_r2c,
+            seq_map_r2c_long=intra_ctx.seq_map_r2c_long,
             seq_map_c2r=intra_ctx.seq_map_c2r,
             ht_mask=intra_ctx.ht_mask,
             ht_mask_bwd=intra_ctx.ht_mask_bwd,
@@ -658,6 +663,11 @@ def _build_intra_cp_context(
     seq_map_c2r = copy_to_device(
         torch.tensor(seq_map_c2r, dtype=seqlen_dtype, device="cpu"), device
     )
+    # int64 form for the bwd dh0 gather; built here so the cast is not a per-step
+    # kernel launch inside the backward.
+    seq_map_r2c_long = copy_to_device(
+        torch.tensor(seq_map_r2c[:-1], dtype=torch.long, device="cpu"), device
+    )
     seq_map_r2c = copy_to_device(
         torch.tensor(seq_map_r2c, dtype=seqlen_dtype, device="cpu"), device
     )
@@ -674,6 +684,7 @@ def _build_intra_cp_context(
         intra_cp_cu_seqlens=cp_cu_seqlens,
         intra_cp_cu_seqlens_cpu=cp_cu_seqlens_cpu,
         seq_map_r2c=seq_map_r2c,
+        seq_map_r2c_long=seq_map_r2c_long,
         seq_map_c2r=seq_map_c2r,
         ht_mask=ht_mask,
         ht_mask_bwd=ht_mask_bwd,

@@ -10,6 +10,9 @@
 #   - async_copy (cp.async) producers with an h_shared software pipeline: the
 #     next chunk's h_shared cp.async is issued right after its last use
 #     (CONSUMER_K step09) and overlaps steps 12/15 + the STORE phase.
+#   - per-buffer operand prefetch: each q/k/v/a/do copy for the next chunk is
+#     issued right after that buffer's last read, overlapping the bulk load with
+#     the rest of the iteration.
 #   - GEMM reordering (U = K @ S0 hoisted before dV') and shared-buffer reuse
 #     to drop fragment save/restore round-trips.
 #   - fused single-pass reductions (dg, db colsum) that reuse dead fragments.
@@ -30,6 +33,11 @@ from .utils import should_enable_aiu
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
         tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
+        # Tail handling masks every OOB access explicitly; merging shared
+        # allocations aggressively and skipping safe-memory legalization
+        # keep outputs bit-identical on M890P (hk32 8k_1seq).
+        tilelang.PassConfigKey.TL_DISABLE_SAFE_MEMORY_ACCESS: True,
+        tilelang.PassConfigKey.TL_ENABLE_AGGRESSIVE_SHARED_MEMORY_MERGE: True,
     },
 )
 def tilelang_fused_chunk_gdr_bwd(
@@ -55,11 +63,6 @@ def tilelang_fused_chunk_gdr_bwd(
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
-
-    # - FLASH_QLA_BWD_WAIT_SINK=1: retire only the h_shared prefetch group at
-    #   the dg_last block; q/k/v/a/do bulk loads stay in flight across the
-    #   dg_last reduction and are retired before their first use (dOg).
-    wait_sink = os.environ.get("FLASH_QLA_BWD_WAIT_SINK", "1") == "1"
 
     if is_varlen:
         q_shape = (1, num_tokens, Hg, DK)
@@ -329,46 +332,14 @@ def tilelang_fused_chunk_gdr_bwd(
                 right = left + block_S
 
                 if i_s > 0:
-                    # Batch-emit async copies (cp.async + commit_group);
-                    # h_shared cp.async was issued at the end of prev iter.
-                    if enable_aiu:
-                        T.copy(v[batch_idx, left:right, bh, 0:DV], v_shared)
-                        T.copy(k[batch_idx, left:right, bhg, 0:DK], k_shared)
-                        T.copy(q[batch_idx, left:right, bhg, 0:DK], q_shared)
-                        T.copy(a[batch_idx, left:right, bh, 0:block_S], a_shared)
-                        T.copy(dout[batch_idx, left:right, bh, 0:DV], do_shared)
-                    else:
-                        T.async_copy(
-                            v[batch_idx, left:right, bh, 0:DV],
-                            v_shared,
-                        )
-                        T.async_copy(
-                            k[batch_idx, left:right, bhg, 0:DK],
-                            k_shared,
-                        )
-                        T.async_copy(
-                            q[batch_idx, left:right, bhg, 0:DK],
-                            q_shared,
-                        )
-                        T.async_copy(
-                            a[batch_idx, left:right, bh, 0:block_S],
-                            a_shared,
-                        )
-                        T.async_copy(
-                            dout[batch_idx, left:right, bh, 0:DV],
-                            do_shared,
-                        )
-
-                    # 2. Commit the g/b prefetched to registers at the previous
-                    #    loop top (no global-load stall at the loop top).
+                    # All q/k/v/a/do/h copies for this chunk were issued
+                    # during the previous iteration, right after each buffer's
+                    # last read.
                     for j_s in T.Parallel(block_S):
                         g_shared[j_s] = g_next[j_s]
                         b_shared[j_s] = b_next[j_s]
 
-                    # 3. Wait for all cp.async to complete (per-thread)
-                    #    Includes h_shared from prev iteration + 5 new copies
-                    if not wait_sink:
-                        T.ptx_wait_group(0)
+                    T.ptx_wait_group(0)
 
                 # Zero-init dg accumulator; also acts as an implicit
                 # __syncthreads so all shared loads above are visible.
@@ -400,14 +371,6 @@ def tilelang_fused_chunk_gdr_bwd(
                 # Use T.copy to give reduce_fragment a GEMM-adaptive layout
                 # so T.reduce_sum generates correct cross-warp AllReduce.
                 T.copy(dh_fragment, reduce_fragment)
-                if wait_sink:
-                    # Only h_shared (committed at end of prev iter) is read
-                    # below. Outstanding groups = h + 5 new copies (4 for
-                    # warps that skip the conditional a load), so
-                    # wait_group(4) retires h for every warp; q/k/v/a/do
-                    # retire at the compiler-inserted wait before dOg,
-                    # overlapping the bulk loads with the dg_last reduction.
-                    T.ptx_wait_group(4)
                 if state_v_first:
                     for j_v, j_k in T.Parallel(DV, DK):
                         reduce_fragment[j_v, j_k] *= h_shared[j_v, j_k]
@@ -624,6 +587,12 @@ def tilelang_fused_chunk_gdr_bwd(
                         clear_accum=True,
                     )
 
+                if chunk_idx > 0:
+                    if enable_aiu:
+                        T.copy(dout[batch_idx, left - block_S:left, bh, 0:DV], do_shared)
+                    else:
+                        T.async_copy(dout[batch_idx, left - block_S:left, bh, 0:DV], do_shared)
+
                 # 09
                 # dQ = s * g * dQ  — merged 2 T.Parallel into 1
                 for j_s, j_k in T.Parallel(block_S, DK):
@@ -696,6 +665,12 @@ def tilelang_fused_chunk_gdr_bwd(
                     transpose_B=True,
                     clear_accum=True,
                 )
+                # a_shared last read done.
+                if chunk_idx > 0:
+                    if enable_aiu:
+                        T.copy(a[batch_idx, left - block_S:left, bh, 0:block_S], a_shared)
+                    else:
+                        T.async_copy(a[batch_idx, left - block_S:left, bh, 0:block_S], a_shared)
                 # At = K @ K^T — use k_shared directly
                 T.gemm(
                     k_shared,
@@ -877,11 +852,24 @@ def tilelang_fused_chunk_gdr_bwd(
                     clear_accum=False,
                 )
 
+                # q_shared last read done.
+                if chunk_idx > 0:
+                    if enable_aiu:
+                        T.copy(q[batch_idx, left - block_S:left, bhg, 0:DK], q_shared)
+                    else:
+                        T.async_copy(q[batch_idx, left - block_S:left, bhg, 0:DK], q_shared)
+
                 # 15
                 # dK += dAs @ K — use k_shared directly
                 T.gemm(
                     tmp_shared_1_2, k_shared, dk_fragment, clear_accum=False
                 )
+                # k_shared last read done.
+                if chunk_idx > 0:
+                    if enable_aiu:
+                        T.copy(k[batch_idx, left - block_S:left, bhg, 0:DK], k_shared)
+                    else:
+                        T.async_copy(k[batch_idx, left - block_S:left, bhg, 0:DK], k_shared)
 
                 # Store results.
                 # The h_shared prefetch cp.async runs concurrently with these
@@ -911,6 +899,12 @@ def tilelang_fused_chunk_gdr_bwd(
                             ]
                 else:
                     T.copy(v_shared, dv[batch_idx, left:right, bh, 0:DV])
+                # v_shared last read done.
+                if chunk_idx > 0:
+                    if enable_aiu:
+                        T.copy(v[batch_idx, left - block_S:left, bh, 0:DV], v_shared)
+                    else:
+                        T.async_copy(v[batch_idx, left - block_S:left, bh, 0:DV], v_shared)
 
                 # Store dk. Common path stages dk_fragment through the (now
                 # dead) tmp_shared_2_1 so the global store is vectorized
