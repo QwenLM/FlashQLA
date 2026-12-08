@@ -7,6 +7,21 @@ from .index import prepare_chunk_indices, prepare_chunk_offsets, tensor_cache
 from .contiguous import input_guard
 
 
+def compute_version() -> str:
+    """CUDA-style compute version; PPU builds fall back to hgcc (ppu_15 == sm89)."""
+    import tilelang
+    try:
+        return tilelang.contrib.nvcc.get_target_compute_version()
+    except Exception:
+        # The hgcc probe exists only on PPU builds; otherwise keep the original error.
+        if not hasattr(tilelang.contrib, "hgcc"):
+            raise
+        ppu = tilelang.contrib.hgcc.get_target_compute_version()
+    if ppu != "1.5":
+        raise ValueError(f"Unsupported PPU compute version: {ppu}")
+    return "8.9"
+
+
 __all__ = [
     "pad_and_reshape",
     "pack",
@@ -19,4 +34,5 @@ __all__ = [
     "prepare_chunk_offsets",
     "tensor_cache",
     "input_guard",
+    "compute_version",
 ]

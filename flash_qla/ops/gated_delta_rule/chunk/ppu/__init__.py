@@ -3,7 +3,7 @@
 #
 # PPU M890P / SM89-class backend: K == V == 128, chunk_size == 64.
 # Forced intra CP supports training; uncalibrated auto CP stays off.
-# Combined inter+intra CP is unsupported.
+# Combined inter+intra CP is supported through aggregate_card_state.
 
 from .fused_fwd import fused_gdr_fwd, tilelang_fused_chunk_gdr_fwd
 from .fused_bwd import fused_gdr_bwd, tilelang_fused_chunk_gdr_bwd
@@ -15,6 +15,7 @@ from .cp_fwd import (
     get_warmup_chunks_bidi,
     correct_initial_states,
     correct_terminal_states,
+    aggregate_card_state,
     tilelang_get_warmup_chunks,
     tilelang_get_warmup_chunks_bidi,
     tilelang_correct_h0,
@@ -46,8 +47,6 @@ for _jit in (
 ):
     _jit.target = _PPU_TARGET
 del _jit
-
-aggregate_card_state = None  # combined inter+intra CP unsupported
 
 __all__ = [
     "fused_gdr_fwd",

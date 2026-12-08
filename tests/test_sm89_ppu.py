@@ -29,7 +29,7 @@ def test_dispatch_sm89():
     assert chunk_mod.CHUNK_SIZE == 64
     assert chunk_mod.SUPPORTS_AUTO_CP is True  # calibrated sm89 auto-CP model
     assert chunk_mod.fused_gdr_dh.__module__.endswith("ppu.cp_bwd")
-    assert chunk_mod.aggregate_card_state is None
+    assert chunk_mod.aggregate_card_state.__module__.endswith("ppu.cp_fwd")
     assert chunk_mod.fused_gdr_fwd.__module__.endswith("ppu.fused_fwd")
     assert chunk_mod.fused_gdr_bwd.__module__.endswith("ppu.fused_bwd")
     assert chunk_mod.fused_gdr_h.__module__.endswith("ppu.prepare_h")

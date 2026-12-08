@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import functools
 import importlib
-import os
 from collections.abc import Callable
 from dataclasses import dataclass
 
@@ -183,12 +182,9 @@ def coef_rows(backend: str, kernels) -> tuple[str, ...]:
 
 @functools.lru_cache(maxsize=1)
 def current_arch() -> str:
-    # Mirror the dispatcher's FLASH_QLA_FORCE_SM89 override: PPU M890P reports no
-    # CUDA arch to tilelang, so honour the escape hatch before probing nvcc.
-    if os.environ.get("FLASH_QLA_FORCE_SM89", "0") == "1":
-        return "sm89"
-    import tilelang
-    version = tilelang.contrib.nvcc.get_target_compute_version()
+    # nvcc probe raises on PPU; compute_version falls back to the hgcc probe.
+    from flash_qla.utils import compute_version
+    version = compute_version()
     if version not in COMPUTE_VERSION_ARCH:
         raise ValueError(
             f"FlashQLA supports sm89, sm90, sm100, sm103, sm120 and sm121 only. "
