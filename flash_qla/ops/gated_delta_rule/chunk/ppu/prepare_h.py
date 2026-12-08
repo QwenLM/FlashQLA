@@ -13,6 +13,7 @@ from .utils import should_enable_aiu
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     },
 )
 def tilelang_prepare_h(
@@ -204,6 +205,7 @@ def tilelang_prepare_h(
                     T.copy(
                         k[batch_idx, left:right, bhg, 0:DK],
                         k_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_k in T.Parallel(block_S, DK):
@@ -217,6 +219,7 @@ def tilelang_prepare_h(
                     T.copy(
                         v[batch_idx, left:right, bh, 0:DV],
                         v_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_v in T.Parallel(block_S, DV):
@@ -230,6 +233,7 @@ def tilelang_prepare_h(
                     T.copy(
                         a[batch_idx, left:right, bh, 0:block_S],
                         a_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_t in T.Parallel(block_S, block_S):
@@ -270,19 +274,23 @@ def tilelang_prepare_h(
                         else:
                             b_shared[j_s] = 0
 
-                T.sync_threads()
+                T.ptx_commit_group()
 
                 # [CONSUMER_S] S4[S] S
                 T.copy(h_fragment, h_shared)
 
                 # [CONSUMER_Y] Precompute g_last/g
-                g_last_local_Y[0] = g_shared[block_S - 1]
+                # Read g_last from global so this block needs no cross-warp barrier.
+                g_last_local_Y[0] = g[batch_idx, T.min(left + block_S - 1, seq_end_idx - 1), bh]
                 for j_s in T.Parallel(block_S):
                     g_rev_exp_shared[j_s] = T.exp2(
                         (g_last_local_Y[0] - g_shared[j_s])
                         * 1.442695
                     )
                 g_last_local_Y[0] = T.exp2(g_last_local_Y[0] * 1.442695)
+
+                T.ptx_wait_group(0)
+                T.sync_threads()
 
                 # [CONSUMER_X] X = A^T @ K
                 T.gemm(
@@ -299,9 +307,8 @@ def tilelang_prepare_h(
                 T.copy(x_fragment, x_shared)
 
                 # [CONSUMER_S] S = g_last * S
-                g_last_local_S[0] = T.exp2(
-                    g_shared[block_S - 1] * 1.442695
-                )
+                # Reuse the g_last already exponentiated above; identical value.
+                g_last_local_S[0] = g_last_local_Y[0]
                 if state_v_first:
                     for j_v, j_k in T.Parallel(DV, DK):
                         h_fragment[j_v, j_k] *= g_last_local_S[0]
@@ -364,6 +371,8 @@ def tilelang_prepare_h(
                     g_prod_X[0] += g_shared[block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_R, m_shared_R)
+                    T.sync_threads()
+
                     # Z = K @ M
                     T.gemm(
                         k_shared[:, :],
@@ -373,6 +382,8 @@ def tilelang_prepare_h(
                     )
                     # S4[Z] Z
                     T.copy(z_fragment_R, z_shared_R)
+                    T.sync_threads()
+
                     # M += X^T @ Z
                     T.gemm(
                         x_shared,
@@ -387,6 +398,8 @@ def tilelang_prepare_h(
                     g_prod_Y[0] += g_shared[block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_L, m_shared_L)
+                    T.sync_threads()
+
                     # Z = K @ M
                     T.gemm(
                         k_shared[:, :],
@@ -396,6 +409,8 @@ def tilelang_prepare_h(
                     )
                     # S4[Z] Z
                     T.copy(z_fragment_L, z_shared_L)
+                    T.sync_threads()
+
                     # M += X^T @ Z
                     T.gemm(
                         x_shared,

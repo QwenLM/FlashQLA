@@ -18,7 +18,7 @@ TARGET_NUM_CTAS = int(MULTI_PROCESSOR_COUNT * 0.7)
     # out_idx=[-3, -2, -1],
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
-        # tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     },
 )
 def tilelang_fused_chunk_gdr_fwd(
@@ -202,6 +202,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.copy(
                         q[batch_idx, left:right, bhg, 0:DK],
                         q_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_k in T.Parallel(block_S, DK):
@@ -214,6 +215,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.copy(
                         k[batch_idx, left:right, bhg, 0:DK],
                         k_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_k in T.Parallel(block_S, DK):
@@ -226,6 +228,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.copy(
                         v[batch_idx, left:right, bh, DV_start:DV_end],
                         v_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_v in T.Parallel(block_S, block_DV):
@@ -248,6 +251,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.copy(
                         a[batch_idx, left:right, bh, 0:block_S],
                         a_shared[:, :],
+                        annotations={"no_implicit_async_commit_wait": 1},
                     )
                 else:
                     for j_s, j_t in T.Parallel(block_S, block_S):
@@ -266,6 +270,7 @@ def tilelang_fused_chunk_gdr_fwd(
                         else:
                             g_shared[j_s] = g[batch_idx, seq_end_idx - 1, bh]
 
+                T.ptx_commit_group()
                 T.sync_threads()
 
                 # [CONSUMER_S] S4[S] S
@@ -285,6 +290,9 @@ def tilelang_fused_chunk_gdr_fwd(
                         ),
                         0.0,
                     )
+                T.ptx_wait_group(0)
+                T.sync_threads()
+
                 # [CONSUMER_O] P = Q K^T
                 T.gemm(
                     q_shared[:, :],
