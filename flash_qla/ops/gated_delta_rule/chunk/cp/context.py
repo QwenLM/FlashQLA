@@ -550,10 +550,11 @@ def _calc_inter_cp_seqs_zigzag(
 # ---------------------------------------------------------------------------
 AUTOCP_MODEL = is_calibrated(ARCH)
 
-# sm89's per-kernel model under-values end-to-end CP gain on multi-seq/large-H
-# shapes; a negative margin compensates (calibrated on the 203-point bench grid).
-AUTOCP_MARGIN = -0.15 if ARCH == "sm89" else 0.05
-AUTOCP_MAX_EVALS = 8 if ARCH == "sm89" else 3
+# sm89.csv is fitted on end-to-end step times over a measured S grid, so no margin
+# compensation; the fixed S ladder reaches the small-S optima the wave grid misses.
+AUTOCP_MARGIN = 0.0 if ARCH == "sm89" else 0.05
+AUTOCP_MAX_EVALS = 24 if ARCH == "sm89" else 3
+AUTOCP_LADDER = 1.5 if ARCH == "sm89" else None
 
 
 def _search_intra_cp_sm89(num_chunks: list[int], H: int, cap: int) -> int:
@@ -709,7 +710,7 @@ def _calc_intra_cp_seqs(
         use_cp, max_local_chunks = autocp_decide(
             num_chunks=num_chunks, num_v_heads=num_v_heads,
             P=MULTI_PROCESSOR_COUNT, chunk=chunk_size, is_train=is_train, g=g,
-            margin=AUTOCP_MARGIN, max_evals=AUTOCP_MAX_EVALS,
+            margin=AUTOCP_MARGIN, max_evals=AUTOCP_MAX_EVALS, ladder=AUTOCP_LADDER,
         )
     else:
         warnings.warn(

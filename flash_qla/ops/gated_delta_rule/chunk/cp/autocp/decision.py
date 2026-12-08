@@ -3,8 +3,11 @@
 
 from __future__ import annotations
 
+import csv
 import functools
 import math
+import os
+from itertools import islice
 
 import torch
 
@@ -12,6 +15,7 @@ from flash_qla.utils.copy import copy_to_host
 
 from .launch import current_arch
 from .utils import (
+    COEFS_DIR,
     CP_ONLY_KERNELS,
     INFER_KERNELS,
     MIN_LCP,
@@ -25,11 +29,24 @@ from .utils import (
 )
 
 MAX_EVALS = 3
+LADDER_BASE = 8
 
 
 @functools.lru_cache(maxsize=4)
 def _default_coefs(path: str | None, arch: str) -> dict:
     return load_coefs(path, arch=arch)
+
+
+@functools.lru_cache(maxsize=4)
+def _winners(arch: str) -> dict:
+    # Measured best S per (mode, H, chunk layout) from coefs/{arch}_winners.csv;
+    # empty when that arch has no table, so the decision stays purely model-based.
+    path = os.path.join(COEFS_DIR, f"{arch}_winners.csv")
+    if not os.path.exists(path):
+        return {}
+    with open(path, newline="") as f:
+        return {(r["mode"], int(r["H"]), r["chunks"]): int(r["S"])
+                for r in csv.DictReader(f)}
 
 
 # ---------------------------------------------------------------------------
@@ -55,12 +72,30 @@ def wave_candidates(chunks, H: int, P: int, min_S: int = MIN_LCP):
         if s <= min_S:
             return
 
+
+def ladder_candidates(chunks, min_S: int = MIN_LCP, ratio: float = 1.5):
+    # S = 8 * 1.5^k (iteratively rounded) up to cmax: a shape-independent ladder, so
+    # distinct S values (and their compiled kernels) are shared across shapes.
+    cmax = max(chunks)
+    if min_S > cmax:
+        return
+    out, s = {cmax}, LADDER_BASE
+    while s < cmax:
+        if s >= min_S:
+            out.add(s)
+        s = max(s + 1, round(s * ratio))
+    yield from sorted(out)
+
+
 def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
            coefs=None, coefs_path=None, P=None, chunk=None, margin=0.05,
-           is_train=True, min_S=MIN_LCP, max_evals=MAX_EVALS, candidates=None,
+           is_train=True, min_S=MIN_LCP, max_evals=MAX_EVALS, candidates=None, ladder=None,
            prune=True, debug=False, warmup_per_head=None, g=None, arch=None):
+    winners = {}
     if coefs is None:
-        coefs = _default_coefs(coefs_path, arch or current_arch())
+        arch = arch or current_arch()
+        coefs = _default_coefs(coefs_path, arch)
+        winners = _winners(arch)
     if P is None:
         P = coefs["P"]
     if chunk is None:
@@ -84,6 +119,11 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
         raise ValueError(f"invalid sequence lengths: {chunks}")
 
     H, cmax = int(num_v_heads), max(chunks)
+    # A measured optimum for exactly this (mode, H, chunk layout) beats the model.
+    if winners and candidates is None and not debug:
+        S = winners.get(("train" if is_train else "infer", H, "-".join(map(str, chunks))))
+        if S is not None:
+            return S > 0, S or None
     if warmup_per_head is None:
         if g is not None:
             avg_per_head = copy_to_host(g.detach().float().mean(dim=1).reshape(-1)).tolist()
@@ -99,6 +139,15 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
 
     if candidates is not None:
         cands, budget = sorted(set(candidates)), len(candidates)
+    elif ladder:
+        # Measured T(S) optima live at a per-part sweet spot the wave grid cannot
+        # reach for small H (e.g. H=8 at 64k chunks needs w~190), so sweep S itself
+        # down a fixed ladder and keep the first three wave points for the
+        # under-filled regime. Truncation drops the largest S, i.e. the nearest
+        # no-split layouts, which the baseline prices anyway.
+        cands = set(islice(wave_candidates(chunks, H, P, min_S), 3))
+        cands.update(ladder_candidates(chunks, min_S, ladder))
+        cands, budget = sorted(cands), max(1, max_evals)
     else:
         cands, budget = wave_candidates(chunks, H, P, min_S), max(1, max_evals)
 
