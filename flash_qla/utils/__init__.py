@@ -8,18 +8,18 @@ from .contiguous import input_guard
 
 
 def compute_version() -> str:
-    """CUDA-style compute version; PPU builds fall back to hgcc (ppu_15 == M890P)."""
+    """CUDA-style compute version; probes each vendor's toolchain in turn."""
     import tilelang
     try:
         return tilelang.contrib.nvcc.get_target_compute_version()
     except Exception:
-        # The hgcc probe exists only on PPU builds; otherwise keep the original error.
-        if not hasattr(tilelang.contrib, "hgcc"):
-            raise
-        ppu = tilelang.contrib.hgcc.get_target_compute_version()
-    if ppu != "1.5":
-        raise ValueError(f"Unsupported PPU compute version: {ppu}")
-    return "8.9"
+        pass
+    try:
+        if tilelang.contrib.hgcc.get_target_compute_version() == "1.5":
+            return "8.9"  # ppu_15 == Zhenwu M890P
+    except Exception:
+        pass
+    raise ValueError("FlashQLA found no supported device")
 
 
 __all__ = [
