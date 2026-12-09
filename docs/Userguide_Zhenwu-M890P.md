@@ -23,9 +23,8 @@ Besides same algorithm built on FlashQLA's fused-kernel design and auto-CP frame
   reductions and STG.128 stores cut fragment round-trips and redundant passes.
 - **Shared-memory merging with explicit tail masking** — the working set fits the smaller
   shared memory, with bit-identical outputs.
-- **Measurement-driven CP tuning** — a step-time-fitted model, a winners table and a
-  shared-kernel S ladder find split optima the model search misses, with no per-shape
-  recompilation.
+- **Measurement-driven CP tuning** — a step-time-fitted model and a shared-kernel S
+  ladder find split optima the wave grid misses, with no per-shape recompilation.
 - **Single-writer `dg` write-back + padding-tail zeroing** — varlen stays correct, without
   write races.
 
@@ -95,8 +94,8 @@ python -m pytest tests/test_m890p_ppu.py -m "not slow" -q      # correctness
 
 | `qla_dual` ratio | vs `fla_kcp` | vs `qla_inter` | vs `naive_dual` |
 |---|---|---|---|
-| INFER | 0.94–1.76× | 0.96–2.03× | 1.07–1.78× |
-| TRAIN | 1.05–1.60× | 1.01–2.18× | 1.03–1.37× |
+| INFER | 0.54–2.20× | 0.58–2.64× | 1.05–1.80× |
+| TRAIN | 1.04–1.58× | 1.02–2.17× | 1.04–1.37× |
 
 - **N/A**: `fla_kcp` backward is unavailable for `h16/32 GQA` and `h16/64 GQA` — the same
   12 rows left blank in the H200 table.

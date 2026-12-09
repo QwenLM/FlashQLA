@@ -3,10 +3,8 @@
 
 from __future__ import annotations
 
-import csv
 import functools
 import math
-import os
 from itertools import islice
 
 import torch
@@ -15,7 +13,6 @@ from flash_qla.utils.copy import copy_to_host
 
 from .launch import current_arch
 from .utils import (
-    COEFS_DIR,
     CP_ONLY_KERNELS,
     INFER_KERNELS,
     MIN_LCP,
@@ -35,18 +32,6 @@ LADDER_BASE = 8
 @functools.lru_cache(maxsize=4)
 def _default_coefs(path: str | None, arch: str) -> dict:
     return load_coefs(path, arch=arch)
-
-
-@functools.lru_cache(maxsize=4)
-def _winners(arch: str) -> dict:
-    # Measured best S per (mode, H, chunk layout) from coefs/{arch}_winners.csv;
-    # empty when that arch has no table, so the decision stays purely model-based.
-    path = os.path.join(COEFS_DIR, f"{arch}_winners.csv")
-    if not os.path.exists(path):
-        return {}
-    with open(path, newline="") as f:
-        return {(r["mode"], int(r["H"]), r["chunks"]): int(r["S"])
-                for r in csv.DictReader(f)}
 
 
 # ---------------------------------------------------------------------------
@@ -91,11 +76,8 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
            coefs=None, coefs_path=None, P=None, chunk=None, margin=0.05,
            is_train=True, min_S=MIN_LCP, max_evals=MAX_EVALS, candidates=None, ladder=None,
            prune=True, debug=False, warmup_per_head=None, g=None, arch=None):
-    winners = {}
     if coefs is None:
-        arch = arch or current_arch()
-        coefs = _default_coefs(coefs_path, arch)
-        winners = _winners(arch)
+        coefs = _default_coefs(coefs_path, arch or current_arch())
     if P is None:
         P = coefs["P"]
     if chunk is None:
@@ -119,11 +101,6 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
         raise ValueError(f"invalid sequence lengths: {chunks}")
 
     H, cmax = int(num_v_heads), max(chunks)
-    # A measured optimum for exactly this (mode, H, chunk layout) beats the model.
-    if winners and candidates is None and not debug:
-        S = winners.get(("train" if is_train else "infer", H, "-".join(map(str, chunks))))
-        if S is not None:
-            return S > 0, S or None
     if warmup_per_head is None:
         if g is not None:
             avg_per_head = copy_to_host(g.detach().float().mean(dim=1).reshape(-1)).tolist()
