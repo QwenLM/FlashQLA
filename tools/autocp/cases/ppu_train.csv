@@ -1,5 +1,5 @@
 name,H,seqlens,swa_ratio
-# PPU M890P (sm89, P=39) calibration workload: mirrors the bench grid
+# PPU M890P (P=39) calibration workload: mirrors the bench grid
 # h_v in {4,8,16,24,32,48,64}, 1/2/4/8 seq, total 2k..32k. Hk defaults to H.
 h4_8k,4,8192,0
 h4_32k,4,32768,0

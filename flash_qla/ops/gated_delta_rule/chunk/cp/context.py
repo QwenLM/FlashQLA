@@ -550,14 +550,14 @@ def _calc_inter_cp_seqs_zigzag(
 # ---------------------------------------------------------------------------
 AUTOCP_MODEL = is_calibrated(ARCH)
 
-# sm89.csv is fitted on end-to-end step times over a measured S grid, so no margin
+# m890p.csv is fitted on end-to-end step times over a measured S grid, so no margin
 # compensation; the fixed S ladder reaches the small-S optima the wave grid misses.
-AUTOCP_MARGIN = 0.0 if ARCH == "sm89" else 0.05
-AUTOCP_MAX_EVALS = 24 if ARCH == "sm89" else 3
-AUTOCP_LADDER = 1.5 if ARCH == "sm89" else None
+AUTOCP_MARGIN = 0.0 if ARCH == "m890p" else 0.05
+AUTOCP_MAX_EVALS = 24 if ARCH == "m890p" else 3
+AUTOCP_LADDER = 1.5 if ARCH == "m890p" else None
 
 
-def _search_intra_cp_sm89(num_chunks: list[int], H: int, cap: int) -> int:
+def _search_intra_cp_m890p(num_chunks: list[int], H: int, cap: int) -> int:
     # cost(m) = tail_waste + BETA*partitions; tail_waste = ceil(grid/P)*P/grid - 1
     # is the partial-last-wave CU-time fraction, BETA penalizes partition warmup.
     P = MULTI_PROCESSOR_COUNT
@@ -590,9 +590,9 @@ def _heuristic_intra_cp(num_chunks: list[int], H: int,
     # Set min to 4 to ensure multi-stage pipelining in fused_gdr;
     max_local_chunks = max(max_local_chunks, 4)
 
-    if ARCH == "sm89" and is_train and len(num_chunks) == 1:
+    if ARCH == "m890p" and is_train and len(num_chunks) == 1:
         # Single-seq ppu training bwd: retune by wave/warmup cost model; other shapes keep the sqrt heuristic.
-        max_local_chunks = _search_intra_cp_sm89(num_chunks, H, max_local_chunks)
+        max_local_chunks = _search_intra_cp_m890p(num_chunks, H, max_local_chunks)
 
     # Disable CP when sequences are too short or B * H naturally saturates SM occupancy.
     # CP has fixed overhead (warmup + correct_initial_states) that only pays off
@@ -600,7 +600,7 @@ def _heuristic_intra_cp(num_chunks: list[int], H: int,
 
     Be = sum(num_chunks) / max(num_chunks)
 
-    if ARCH == "sm89":
+    if ARCH == "m890p":
         # Calibrated on 8k_1seq bwd H-sweep: CP helps when Be*H under-fills the CUs
         # (H<=24: 1.2-4.5x; H=32: 0.94x) and the sequence amortizes warmup.
         use_cp = (is_train and Be * H <= (MULTI_PROCESSOR_COUNT * 2) // 3

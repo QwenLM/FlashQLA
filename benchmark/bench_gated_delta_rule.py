@@ -266,7 +266,6 @@ def bench_fwd(
     auto_cp: bool = True,
     backend: str = "event",
     swa_ratio: float = 0.75,
-    force_intra_cp: bool = False,
 ) -> Tuple[float, float, float]:
     """
     Run Forward Pass Benchmark.
@@ -284,7 +283,7 @@ def bench_fwd(
     cp_context = build_cp_context(
         cu_seqlens,
         enable_inter=False, enable_intra=auto_cp,
-        num_v_heads=h_v, is_train=False, force_intra_cp=force_intra_cp,
+        num_v_heads=h_v, is_train=False,
     )
 
     def call_qla_fwd():
@@ -381,7 +380,6 @@ def bench_bwd(
     auto_cp: bool = True,
     backend: str = "event",
     swa_ratio: float = 0.75,
-    force_intra_cp: bool = False,
 ) -> Tuple[float, float]:
     """
     Run Backward Pass Benchmark.
@@ -404,7 +402,7 @@ def bench_bwd(
     cp_context = build_cp_context(
         cu_seqlens,
         enable_inter=False, enable_intra=auto_cp,
-        num_v_heads=h_v, is_train=True, force_intra_cp=force_intra_cp,
+        num_v_heads=h_v, is_train=True,
     )
     try:
         result = qla_fwd(
@@ -459,19 +457,10 @@ def bench_bwd(
         results["flash_qla"] = float("nan")
 
     if HAS_FLA:
+        def call_fla_bwd():
+            return fla_bwd(q, k, v, g_cumsum, beta, A, scale, h0, do, dht, cu_seqlens=cu_seqlens)
+
         try:
-            # FLA backward needs its own log2 gate and WY intermediates.
-            fla_g, _, fla_A, _, fla_h0, _ = fla_fwd(
-                q, k, v, g, beta, scale=scale, initial_state=h0,
-                output_final_state=True, cu_seqlens=cu_seqlens,
-            )
-
-            def call_fla_bwd():
-                return fla_bwd(
-                    q, k, v, fla_g, beta, fla_A, scale, fla_h0, do, dht,
-                    cu_seqlens=cu_seqlens,
-                )
-
             mean = tilelang.profiler.do_bench(call_fla_bwd, warmup=warmup, rep=repeats, backend=backend)
             results["fla"] = mean
         except RuntimeError as e:
@@ -516,7 +505,6 @@ def main():
     parser.add_argument("--skip-fi", action="store_true")
     parser.add_argument("--skip-fla", action="store_true")
     parser.add_argument("--no-cp", action="store_true", help="Disable chunk parallel")
-    parser.add_argument("--force-intra-cp", action="store_true", help="Force intra CP without changing the auto policy")
     parser.add_argument("--swa-ratio", type=float, default=0.75,
                         help="Fraction of v heads with a decaying g; the rest get g=0 "
                              "(full-history). 0 = every head full-history, which is the "
@@ -524,8 +512,6 @@ def main():
     parser.add_argument("--backend", choices=["event", "cudagraph"], default="cudagraph",
                         help="Profiler backend: event (per-iter CUDA events) or cudagraph (graph replay, eliminates host dispatch overhead)")
     args = parser.parse_args()
-    if args.no_cp and args.force_intra_cp:
-        parser.error("--no-cp and --force-intra-cp are mutually exclusive")
 
     if not torch.cuda.is_available():
         print("CUDA not available.")
@@ -541,7 +527,6 @@ def main():
     print(f"GPU: {gpu_name}")
     print("Models: Qwen3.8 (Max, 27B) + Qwen3.5 (397B, 35B, 9B, 4B, 2B, 0.8B), d=128")
     print(f"Config: Warmup={args.warmup}, Repeats={args.repeats}, Backend={args.backend}")
-    print(f"CP: enable_intra={not args.no_cp}, force_intra_cp={args.force_intra_cp}, enable_inter=False")
 
     libs = get_lib_versions()
     print("Library Versions:")
@@ -573,7 +558,6 @@ def main():
                         auto_cp=not args.no_cp,
                         backend=args.backend,
                         swa_ratio=args.swa_ratio,
-                        force_intra_cp=args.force_intra_cp,
                     )
 
                     if math.isnan(qla_ms) and math.isnan(fla_ms):
@@ -622,7 +606,6 @@ def main():
                         auto_cp=not args.no_cp,
                         backend=args.backend,
                         swa_ratio=args.swa_ratio,
-                        force_intra_cp=args.force_intra_cp,
                     )
 
                     if math.isnan(qla_bwd_ms) and math.isnan(fla_bwd_ms):

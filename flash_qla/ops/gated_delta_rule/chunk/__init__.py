@@ -15,15 +15,13 @@ compute_version = _compute_version()
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-# Auto intra-card CP is only enabled on arches whose CP backward (fused_gdr_dh) exists.
-SUPPORTS_AUTO_CP = True
-if compute_version == "8.9":
+# NVIDIA Ada also reports 8.9; the ppu backend is for Zhenwu M890P only.
+if compute_version == "8.9" and torch.cuda.get_device_name(0) == "ZW-M890P":
     from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
     from .ppu import fused_gdr_dh, aggregate_card_state
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
-    SUPPORTS_AUTO_CP = True  # auto intra-CP uses the calibrated sm89 heuristic.
 elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
@@ -43,7 +41,7 @@ elif compute_version in ["12.0", "12.1"]:
     CHUNK_SIZE = 32
     _CP_SUPPORTS_SLOT_SCAN = False
 else:
-    raise ValueError(f"FlashQLA now support sm89, sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {compute_version}")
+    raise ValueError(f"FlashQLA now support m890p, sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {compute_version}")
 from .cp import (
     build_cp_context, cp_preprocess_fwd, cp_preprocess_bwd, FlashQLACPContext,
     _create_cu_seqlens,
@@ -62,9 +60,7 @@ def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
     backward, and the backward only ever holds the chunk-local cumsum, not the raw
     per-token gate. The gate-aware decision is opt-in through build_cp_context(g=...).
     """
-    enable_intra = auto_cp and k.shape[0] == 1 and (
-        SUPPORTS_AUTO_CP or (force_intra_cp and fused_gdr_dh is not None)
-    )
+    enable_intra = auto_cp and k.shape[0] == 1
     cu = cu_seqlens
     if enable_intra and cu is None:
         cu = _create_cu_seqlens(k.shape[0], k.shape[1], k.device.index)

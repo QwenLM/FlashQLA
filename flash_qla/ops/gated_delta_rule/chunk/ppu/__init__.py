@@ -1,8 +1,8 @@
 # Copyright (c) 2026 The Qwen team, Alibaba Group.
 # Licensed under The MIT License [see LICENSE for details]
 #
-# PPU M890P / SM89-class backend: K == V == 128, chunk_size == 64.
-# Forced intra CP supports training; uncalibrated auto CP stays off.
+# PPU M890P backend: K == V == 128, chunk_size == 64.
+# Auto intra-CP uses the calibrated M890P latency model.
 # Combined inter+intra CP is supported through aggregate_card_state.
 
 from .fused_fwd import fused_gdr_fwd, tilelang_fused_chunk_gdr_fwd

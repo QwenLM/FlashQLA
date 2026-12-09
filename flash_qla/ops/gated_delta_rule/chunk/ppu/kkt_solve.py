@@ -13,7 +13,6 @@ from .utils import is_zhenwu_m890p, should_enable_aiu
 
 
 @tilelang.jit(
-    # out_idx=[-1],
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
     },
@@ -88,7 +87,7 @@ def tilelang_kkt_solve(
 
         # Load K
         if right <= seq_end_idx:
-            T.copy(k[bb, left:right, bhg, 0:DK], k_shared)  # TODO: speedup
+            T.copy(k[bb, left:right, bhg, 0:DK], k_shared)
         else:
             for j_s, j_k in T.Parallel(block_S, DK):
                 if left + j_s < seq_end_idx:

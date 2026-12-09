@@ -1,12 +1,10 @@
 # Copyright (c) 2026 The Qwen team, Alibaba Group.
 # Licensed under The MIT License [see LICENSE for details].
 #
-# SM89 fused gated-delta-rule backward kernel.
+# M890P fused gated-delta-rule backward kernel.
 #
-# This is the consolidated, performance-tuned implementation (previously
-# developed on the fused_bwd_async_cp branch and merged back here so the sm89
-# arch exposes the same fused_gdr_bwd interface as hopper/blackwell). Key
-# optimizations over a naive port:
+# M890P fused gated-delta-rule backward kernel, exposing the same fused_gdr_bwd
+# interface as hopper/blackwell. Key optimizations over a naive port:
 #   - async_copy (cp.async) producers with an h_shared software pipeline: the
 #     next chunk's h_shared cp.async is issued right after its last use
 #     (CONSUMER_K step09) and overlaps steps 12/15 + the STORE phase.
@@ -29,7 +27,6 @@ from flash_qla.utils import prepare_chunk_offsets
 from .utils import should_enable_aiu
 
 @tilelang.jit(
-    # out_idx=[-5, -4, -3, -2, -1],
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
         tilelang.PassConfigKey.TL_DISABLE_DATA_RACE_CHECK: True,
@@ -227,8 +224,6 @@ def tilelang_fused_chunk_gdr_bwd(
                     ),
                 }
             )
-
-            # T.use_swizzle(10)
 
             # Prefetch the last chunk of data
             #

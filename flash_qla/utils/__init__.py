@@ -8,7 +8,7 @@ from .contiguous import input_guard
 
 
 def compute_version() -> str:
-    """CUDA-style compute version; PPU builds fall back to hgcc (ppu_15 == sm89)."""
+    """CUDA-style compute version; PPU builds fall back to hgcc (ppu_15 == M890P)."""
     import tilelang
     try:
         return tilelang.contrib.nvcc.get_target_compute_version()

@@ -19,15 +19,14 @@ from gdr_common import (
 )
 from flash_qla.utils import l2norm
 
-pytestmark = [pytest.mark.gpu, pytest.mark.sm89]
+pytestmark = [pytest.mark.gpu, pytest.mark.m890p]
 
 
-def test_dispatch_sm89():
+def test_dispatch_m890p():
     import flash_qla.ops.gated_delta_rule.chunk as chunk_mod
 
     assert CHUNK_SIZE == 64
     assert chunk_mod.CHUNK_SIZE == 64
-    assert chunk_mod.SUPPORTS_AUTO_CP is True  # calibrated sm89 auto-CP model
     assert chunk_mod.fused_gdr_dh.__module__.endswith("ppu.cp_bwd")
     assert chunk_mod.aggregate_card_state.__module__.endswith("ppu.cp_fwd")
     assert chunk_mod.fused_gdr_fwd.__module__.endswith("ppu.fused_fwd")
@@ -48,7 +47,7 @@ def test_dispatch_sm89():
 
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
 def test_auto_cp_calibrated(varlen):
-    """Auto CP follows the fitted sm89 latency model: small-H long single-seq
+    """Auto CP follows the fitted M890P latency model: small-H long single-seq
     training splits (CP fills waves), large-H short inference stays off (natural
     parallelism already saturates the CUs); forcing always splits."""
     from flash_qla.ops.gated_delta_rule.chunk import _auto_intra_cp_context

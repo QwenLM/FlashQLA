@@ -202,7 +202,6 @@ def _cp_worker(rank, world_size, enable_intra, cfg, state_v_first, port):
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.needs_bwd
-@pytest.mark.cp_inter
 @pytest.mark.multigpu
 @pytest.mark.parametrize(
     "cu_list, world_size, num_k_heads, num_v_heads, g_scale, use_h0, use_dht, long_memory", CONFIGS,
