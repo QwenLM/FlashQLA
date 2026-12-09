@@ -1,7 +1,7 @@
 # Copyright (c) 2026 The Qwen team, Alibaba Group.
 # Licensed under The MIT License [see LICENSE for details]
 #
-# CP preprocessing kernels for ppu (PPU M890P, sm89-class). Ported from the FlashQLA
+# CP preprocessing kernels for ppu (PPU M890P). Ported from the FlashQLA
 # hopper cp_fwd (plain T.copy / T.Pipelined, no TMA / warp-specialization)
 # with two interface adaptations to match the FLAV2 dispatcher:
 #   - get_warmup_chunks_bidi accepts seq_map_r2c / force_inter_boundaries;
@@ -328,6 +328,41 @@ def tilelang_correct_h0(
         else (raw_batch_size, H, DK, DV)
     )
 
+    # A bf16 M buffer is exact as-is; fp32/fp16 operands split into bf16 hi+lo.
+    m_exact = str(m_buffer_dtype) in ("torch.bfloat16", "bfloat16")
+
+    @T.macro
+    def precise_gemm(A, B, C, scratch, M: int, N: int, trans_A: bool,
+                     trans_B: bool, clear_accum: bool, m_is_a: bool):
+        # bf16x3: split each non-bf16 operand into a bf16 hi part and a bf16
+        # residual, then accumulate hi*lo + lo*hi + hi*hi on the Tensor Cells.
+        # A single-pass MMA rounds operands to bf16/tf32 and drifts over long
+        # scans; the split keeps fp32-grade precision on the fast bf16 MMA
+        # pipeline (hopper uses the same scheme with tf32 operands).
+        A_hi, A_lo, B_hi, B_lo = scratch
+        a_exact = m_exact if m_is_a else False
+        b_exact = m_exact if not m_is_a else False
+        if clear_accum:
+            T.clear(C)
+        for kb in T.serial(T.ceildiv(DK, 32)):
+            for i, k in T.Parallel(M, 32):
+                av = T.cast(A[kb * 32 + k, i] if trans_A else A[i, kb * 32 + k], "float32")
+                hi = T.cast(av, "bfloat16")
+                A_hi[i, k] = hi
+                if not a_exact:
+                    A_lo[i, k] = T.cast(av - T.cast(hi, "float32"), "bfloat16")
+            for j, k in T.Parallel(N, 32):
+                bv = T.cast(B[j, kb * 32 + k] if trans_B else B[kb * 32 + k, j], "float32")
+                hi = T.cast(bv, "bfloat16")
+                B_hi[j, k] = hi
+                if not b_exact:
+                    B_lo[j, k] = T.cast(bv - T.cast(hi, "float32"), "bfloat16")
+            if not b_exact:
+                T.gemm(A_hi[0:M, :], B_lo[0:N, :], C, transpose_B=True, clear_accum=False)
+            if not a_exact:
+                T.gemm(A_lo[0:M, :], B_hi[0:N, :], C, transpose_B=True, clear_accum=False)
+            T.gemm(A_hi[0:M, :], B_hi[0:N, :], C, transpose_B=True, clear_accum=False)
+
     @T.macro
     def kernel_body(
         bb,
@@ -347,13 +382,20 @@ def tilelang_correct_h0(
             (block_DV, DK) if state_v_first else (DK, block_DV),
             dtype=h_buffer_dtype,
         )
-        # gemm operand: cast h_prev to the M dtype so mixed-precision buffers
-        # (fp32 dh + bf16 M) share one operand type.
+        # h_prev stays fp32: precise_gemm casts operands to fp32 before the
+        # bf16 split, so rounding h_prev to the M buffer dtype would lose seed
+        # precision.
         hd_shared = T.alloc_shared(
             (block_DV, DK) if state_v_first else (DK, block_DV),
-            dtype=m_buffer_dtype,
+            dtype=accum_dtype,
         )
         m_shared = T.alloc_shared((DK, DK), dtype=m_buffer_dtype)
+        gemm_scratch = (
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+        )
 
         DV_start = bv * block_DV
         DV_end = (bv + 1) * block_DV
@@ -387,14 +429,14 @@ def tilelang_correct_h0(
             if fallback_mask[idx, bh]:
                 if state_v_first:
                     if transpose_m:
-                        T.gemm(hd_shared, m_shared, h_fragment, clear_accum=False)
+                        precise_gemm(hd_shared, m_shared, h_fragment, gemm_scratch, block_DV, DK, False, False, False, False)
                     else:
-                        T.gemm(hd_shared, m_shared, h_fragment, transpose_B=True, clear_accum=False)
+                        precise_gemm(hd_shared, m_shared, h_fragment, gemm_scratch, block_DV, DK, False, True, False, False)
                 else:
                     if transpose_m:
-                        T.gemm(m_shared, hd_shared, h_fragment, transpose_A=True, clear_accum=False)
+                        precise_gemm(m_shared, hd_shared, h_fragment, gemm_scratch, DK, block_DV, True, False, False, True)
                     else:
-                        T.gemm(m_shared, hd_shared, h_fragment, clear_accum=False)
+                        precise_gemm(m_shared, hd_shared, h_fragment, gemm_scratch, DK, block_DV, False, False, False, True)
 
         last_idx = seq_start_idx if reverse else seq_start_idx + num_iters - 1
         if state_v_first:
@@ -538,11 +580,17 @@ def tilelang_correct_h0(
         )
         hd_shared = T.alloc_shared(
             (block_DV, DK) if state_v_first else (DK, block_DV),
-            dtype=m_buffer_dtype,
+            dtype=accum_dtype,
         )
         m_shared = T.alloc_shared((DK, DK), dtype=m_buffer_dtype)
-        mrun_shared = T.alloc_shared((DK, DK), dtype=m_buffer_dtype)
+        mrun_shared = T.alloc_shared((DK, DK), dtype=accum_dtype)
         mrun_frag = T.alloc_fragment((DK, DK), dtype=accum_dtype)
+        gemm_scratch = (
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+            T.alloc_shared((DK, 32), "bfloat16"),
+        )
 
         DV_start = bv * block_DV
         DV_end = (bv + 1) * block_DV
@@ -555,7 +603,9 @@ def tilelang_correct_h0(
                     mrun_frag[i, j] = 0.0
             T.copy(mrun_frag, mrun_shared)
 
-        for i_s in T.Pipelined(num_iters, num_stages=2):
+        # Serial scan: the compute_m branch writes mrun_shared inside the loop,
+        # and pipelining that loop-carried buffer miscompiles the h update.
+        for i_s in T.serial(num_iters):
             idx = seq_start_idx + num_iters - 1 - i_s if reverse else seq_start_idx + i_s
             if state_v_first:
                 T.copy(
@@ -574,17 +624,17 @@ def tilelang_correct_h0(
             if fallback_mask[idx, bh]:
                 if state_v_first:
                     if transpose_m:
-                        T.gemm(hd_shared, m_shared, h_fragment, clear_accum=False)
+                        precise_gemm(hd_shared, m_shared, h_fragment, gemm_scratch, block_DV, DK, False, False, False, False)
                     else:
-                        T.gemm(hd_shared, m_shared, h_fragment, transpose_B=True, clear_accum=False)
+                        precise_gemm(hd_shared, m_shared, h_fragment, gemm_scratch, block_DV, DK, False, True, False, False)
                 else:
                     if transpose_m:
-                        T.gemm(m_shared, hd_shared, h_fragment, transpose_A=True, clear_accum=False)
+                        precise_gemm(m_shared, hd_shared, h_fragment, gemm_scratch, DK, block_DV, True, False, False, True)
                     else:
-                        T.gemm(m_shared, hd_shared, h_fragment, clear_accum=False)
+                        precise_gemm(m_shared, hd_shared, h_fragment, gemm_scratch, DK, block_DV, False, False, False, True)
             if compute_m and bv == 0:
                 if fallback_mask[idx, bh]:
-                    T.gemm(m_shared, mrun_shared, mrun_frag, clear_accum=True)
+                    precise_gemm(m_shared, mrun_shared, mrun_frag, gemm_scratch, DK, DK, False, False, True, True)
                     T.copy(mrun_frag, mrun_shared)
                 else:
                     T.clear(mrun_shared)
