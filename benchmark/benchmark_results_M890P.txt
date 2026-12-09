@@ -1,234 +1,234 @@
 GPU: ZW-M890P
-Models: Qwen3.5 family (397B, 122B, 35B, 27B, 9B, 4B, 2B, 0.8B), d=128
+Models: Qwen3.8 (Max, 27B) + Qwen3.5 (397B, 35B, 9B, 4B, 2B, 0.8B), d=128
 Config: Warmup=10, Repeats=100, Backend=cudagraph
 Library Versions:
-  torch: 2.10.0 | fla: 0.5.2+v0.1.0 | flashinfer: Not Installed | tilelang: 0.1.12+v0.1.0.ppu2.2.0
-Notes: bf16; chunk_size=64; swa_ratio=0.75; FLA non-CP; FlashInfer N/A (no PPU package).
+  torch: 2.10.0 | fla: 0.5.2 | flashinfer: Not Installed | tilelang: 0.1.12+v0.1.0.ppu2.2.0
+Notes: bf16; chunk_size=64; swa_ratio=0.75; FLA non-CP (fla-for-sail 0.5.2+v0.1.0); FlashInfer N/A (PPU build lacks GDN support).
 FLA: https://github.com/t-head/flash-linear-attention-for-sail/tree/0.5.2%2Bv0.1.0
-==============================================================================================================
+==========================================================================================================================
 
 >>> FORWARD BENCHMARKS
-Model Config     Seqlens            h_qk   h_v    flash_qla [fwd]    FI [fwd]   FLA [fwd]    vs FLA    vs FI
-------------------------------------------------------------------------------------------------------------
-397B/122B TP8    1x32768               2     8       0.983ms       N/A       1.365ms     1.39x     N/A
-397B/122B TP8    1x16384               2     8       0.552ms       N/A       0.707ms     1.28x     N/A
-397B/122B TP8    1x8192                2     8       0.316ms       N/A       0.368ms     1.17x     N/A
-397B/122B TP8    1x4096                2     8       0.200ms       N/A       0.196ms     0.98x     N/A
-397B/122B TP8    1x2048                2     8       0.117ms       N/A       0.121ms     1.04x     N/A
-397B/122B TP8    28672+4096            2     8       0.990ms       N/A       1.288ms     1.30x     N/A
-397B/122B TP8    24576+8192            2     8       0.988ms       N/A       1.201ms     1.22x     N/A
-397B/122B TP8    16384+16384           2     8       0.972ms       N/A       1.058ms     1.09x     N/A
-397B/122B TP8    8192+24576            2     8       0.982ms       N/A       1.203ms     1.22x     N/A
-397B/122B TP8    4096+28672            2     8       0.969ms       N/A       1.283ms     1.32x     N/A
-397B/122B TP8    12288+4096            2     8       0.549ms       N/A       0.623ms     1.14x     N/A
-397B/122B TP8    6144+2048             2     8       0.308ms       N/A       0.327ms     1.06x     N/A
-397B/122B TP8    4096+4096             2     8       0.294ms       N/A       0.292ms     0.99x     N/A
-397B/122B TP8    2048+6144             2     8       0.320ms       N/A       0.325ms     1.02x     N/A
-397B/122B TP8    1024+7168             2     8       0.319ms       N/A       0.347ms     1.09x     N/A
-397B/122B TP8    8192x4                2     8       0.803ms       N/A       1.081ms     1.35x     N/A
-397B/122B TP8    4096x8                2     8       0.816ms       N/A       1.097ms     1.34x     N/A
-397B/122B TP8    2048x4                2     8       0.217ms       N/A       0.299ms     1.38x     N/A
-397B/122B TP8    1024x8                2     8       0.216ms       N/A       0.304ms     1.41x     N/A
+Model Config                   Seqlens            h_qk   h_v    flash_qla [fwd]    FI [fwd]   FLA [fwd]    vs FLA    vs FI
+--------------------------------------------------------------------------------------------------------------------------
+Qwen3.5 397B TP8               1x32768               2     8       0.989ms       N/A       1.373ms     1.39x     N/A  
+Qwen3.5 397B TP8               1x16384               2     8       0.560ms       N/A       0.706ms     1.26x     N/A  
+Qwen3.5 397B TP8               1x8192                2     8       0.322ms       N/A       0.367ms     1.14x     N/A  
+Qwen3.5 397B TP8               1x4096                2     8       0.198ms       N/A       0.197ms     1.00x     N/A  
+Qwen3.5 397B TP8               1x2048                2     8       0.116ms       N/A       0.121ms     1.04x     N/A  
+Qwen3.5 397B TP8               28672+4096            2     8       0.991ms       N/A       1.290ms     1.30x     N/A  
+Qwen3.5 397B TP8               24576+8192            2     8       0.986ms       N/A       1.202ms     1.22x     N/A  
+Qwen3.5 397B TP8               16384+16384           2     8       0.966ms       N/A       1.058ms     1.09x     N/A  
+Qwen3.5 397B TP8               8192+24576            2     8       0.983ms       N/A       1.202ms     1.22x     N/A  
+Qwen3.5 397B TP8               4096+28672            2     8       0.967ms       N/A       1.287ms     1.33x     N/A  
+Qwen3.5 397B TP8               12288+4096            2     8       0.548ms       N/A       0.622ms     1.13x     N/A  
+Qwen3.5 397B TP8               6144+2048             2     8       0.307ms       N/A       0.327ms     1.07x     N/A  
+Qwen3.5 397B TP8               4096+4096             2     8       0.296ms       N/A       0.292ms     0.99x     N/A  
+Qwen3.5 397B TP8               2048+6144             2     8       0.318ms       N/A       0.327ms     1.03x     N/A  
+Qwen3.5 397B TP8               1024+7168             2     8       0.318ms       N/A       0.346ms     1.09x     N/A  
+Qwen3.5 397B TP8               8192x4                2     8       0.805ms       N/A       1.079ms     1.34x     N/A  
+Qwen3.5 397B TP8               4096x8                2     8       0.821ms       N/A       1.100ms     1.34x     N/A  
+Qwen3.5 397B TP8               2048x4                2     8       0.216ms       N/A       0.297ms     1.37x     N/A  
+Qwen3.5 397B TP8               1024x8                2     8       0.218ms       N/A       0.306ms     1.40x     N/A  
 
-397B/122B TP4    1x32768               4    16       1.817ms       N/A       2.121ms     1.17x     N/A
-397B/122B TP4    1x16384               4    16       0.984ms       N/A       1.067ms     1.08x     N/A
-397B/122B TP4    1x8192                4    16       0.546ms       N/A       0.565ms     1.03x     N/A
-397B/122B TP4    1x4096                4    16       0.293ms       N/A       0.297ms     1.01x     N/A
-397B/122B TP4    1x2048                4    16       0.150ms       N/A       0.161ms     1.07x     N/A
-397B/122B TP4    28672+4096            4    16       1.839ms       N/A       2.085ms     1.13x     N/A
-397B/122B TP4    24576+8192            4    16       1.812ms       N/A       1.999ms     1.10x     N/A
-397B/122B TP4    16384+16384           4    16       1.616ms       N/A       1.838ms     1.14x     N/A
-397B/122B TP4    8192+24576            4    16       1.783ms       N/A       1.976ms     1.11x     N/A
-397B/122B TP4    4096+28672            4    16       1.800ms       N/A       2.083ms     1.16x     N/A
-397B/122B TP4    12288+4096            4    16       0.980ms       N/A       1.000ms     1.02x     N/A
-397B/122B TP4    6144+2048             4    16       0.544ms       N/A       0.529ms     0.97x     N/A
-397B/122B TP4    4096+4096             4    16       0.420ms       N/A       0.488ms     1.16x     N/A
-397B/122B TP4    2048+6144             4    16       0.546ms       N/A       0.531ms     0.97x     N/A
-397B/122B TP4    1024+7168             4    16       0.528ms       N/A       0.548ms     1.04x     N/A
-397B/122B TP4    8192x4                4    16       1.619ms       N/A       1.930ms     1.19x     N/A
-397B/122B TP4    4096x8                4    16       1.631ms       N/A       1.800ms     1.10x     N/A
-397B/122B TP4    2048x4                4    16       0.426ms       N/A       0.512ms     1.20x     N/A
-397B/122B TP4    1024x8                4    16       0.429ms       N/A       0.484ms     1.13x     N/A
+Qwen3.8 Max / Qwen3.5 397B TP4 1x32768               4    16       1.820ms       N/A       2.131ms     1.17x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1x16384               4    16       0.985ms       N/A       1.095ms     1.11x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1x8192                4    16       0.548ms       N/A       0.564ms     1.03x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1x4096                4    16       0.292ms       N/A       0.296ms     1.02x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1x2048                4    16       0.152ms       N/A       0.162ms     1.06x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 28672+4096            4    16       1.857ms       N/A       2.065ms     1.11x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 24576+8192            4    16       1.810ms       N/A       1.979ms     1.09x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 16384+16384           4    16       1.618ms       N/A       1.825ms     1.13x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 8192+24576            4    16       1.817ms       N/A       1.980ms     1.09x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 4096+28672            4    16       1.812ms       N/A       2.064ms     1.14x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 12288+4096            4    16       0.991ms       N/A       1.018ms     1.03x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 6144+2048             4    16       0.545ms       N/A       0.526ms     0.97x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 4096+4096             4    16       0.418ms       N/A       0.484ms     1.16x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 2048+6144             4    16       0.544ms       N/A       0.525ms     0.97x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1024+7168             4    16       0.528ms       N/A       0.548ms     1.04x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 8192x4                4    16       1.613ms       N/A       1.917ms     1.19x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 4096x8                4    16       1.630ms       N/A       1.794ms     1.10x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 2048x4                4    16       0.423ms       N/A       0.508ms     1.20x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP4 1024x8                4    16       0.429ms       N/A       0.481ms     1.12x     N/A  
 
-397B/122B TP2    1x32768               8    32       3.300ms       N/A       3.763ms     1.14x     N/A
-397B/122B TP2    1x16384               8    32       1.665ms       N/A       1.813ms     1.09x     N/A
-397B/122B TP2    1x8192                8    32       0.845ms       N/A       0.907ms     1.07x     N/A
-397B/122B TP2    1x4096                8    32       0.438ms       N/A       0.483ms     1.10x     N/A
-397B/122B TP2    1x2048                8    32       0.223ms       N/A       0.256ms     1.15x     N/A
-397B/122B TP2    28672+4096            8    32       2.960ms       N/A       3.699ms     1.25x     N/A
-397B/122B TP2    24576+8192            8    32       3.292ms       N/A       3.768ms     1.14x     N/A
-397B/122B TP2    16384+16384           8    32       3.271ms       N/A       3.931ms     1.20x     N/A
-397B/122B TP2    8192+24576            8    32       3.272ms       N/A       3.905ms     1.19x     N/A
-397B/122B TP2    4096+28672            8    32       3.308ms       N/A       3.970ms     1.20x     N/A
-397B/122B TP2    12288+4096            8    32       1.672ms       N/A       1.820ms     1.09x     N/A
-397B/122B TP2    6144+2048             8    32       0.842ms       N/A       0.923ms     1.10x     N/A
-397B/122B TP2    4096+4096             8    32       0.849ms       N/A       0.947ms     1.12x     N/A
-397B/122B TP2    2048+6144             8    32       0.849ms       N/A       0.942ms     1.11x     N/A
-397B/122B TP2    1024+7168             8    32       0.840ms       N/A       0.954ms     1.14x     N/A
-397B/122B TP2    8192x4                8    32       3.325ms       N/A       3.647ms     1.10x     N/A
-397B/122B TP2    4096x8                8    32       2.933ms       N/A       3.620ms     1.23x     N/A
-397B/122B TP2    2048x4                8    32       0.854ms       N/A       0.907ms     1.06x     N/A
-397B/122B TP2    1024x8                8    32       0.761ms       N/A       0.914ms     1.20x     N/A
+Qwen3.8 Max / Qwen3.5 397B TP2 1x32768               8    32       3.324ms       N/A       3.765ms     1.13x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1x16384               8    32       1.670ms       N/A       1.811ms     1.08x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1x8192                8    32       0.849ms       N/A       0.926ms     1.09x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1x4096                8    32       0.435ms       N/A       0.481ms     1.10x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1x2048                8    32       0.225ms       N/A       0.258ms     1.15x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 28672+4096            8    32       2.961ms       N/A       3.706ms     1.25x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 24576+8192            8    32       3.327ms       N/A       3.786ms     1.14x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 16384+16384           8    32       3.310ms       N/A       3.930ms     1.19x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 8192+24576            8    32       3.331ms       N/A       3.901ms     1.17x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 4096+28672            8    32       3.319ms       N/A       3.967ms     1.20x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 12288+4096            8    32       1.657ms       N/A       1.826ms     1.10x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 6144+2048             8    32       0.847ms       N/A       0.941ms     1.11x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 4096+4096             8    32       0.847ms       N/A       0.966ms     1.14x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 2048+6144             8    32       0.847ms       N/A       0.959ms     1.13x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1024+7168             8    32       0.839ms       N/A       0.971ms     1.16x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 8192x4                8    32       3.290ms       N/A       3.651ms     1.11x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 4096x8                8    32       2.916ms       N/A       3.619ms     1.24x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 2048x4                8    32       0.846ms       N/A       0.904ms     1.07x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP2 1024x8                8    32       0.760ms       N/A       0.925ms     1.22x     N/A  
 
-397B/122B TP1    1x32768              16    64       6.661ms       N/A       7.360ms     1.10x     N/A
-397B/122B TP1    1x16384              16    64       3.338ms       N/A       3.531ms     1.06x     N/A
-397B/122B TP1    1x8192               16    64       1.672ms       N/A       1.711ms     1.02x     N/A
-397B/122B TP1    1x4096               16    64       0.855ms       N/A       0.882ms     1.03x     N/A
-397B/122B TP1    1x2048               16    64       0.438ms       N/A       0.473ms     1.08x     N/A
-397B/122B TP1    28672+4096           16    64       5.912ms       N/A       7.313ms     1.24x     N/A
-397B/122B TP1    24576+8192           16    64       5.912ms       N/A       7.310ms     1.24x     N/A
-397B/122B TP1    16384+16384          16    64       6.699ms       N/A       7.315ms     1.09x     N/A
-397B/122B TP1    8192+24576           16    64       6.711ms       N/A       7.338ms     1.09x     N/A
-397B/122B TP1    4096+28672           16    64       6.649ms       N/A       7.365ms     1.11x     N/A
-397B/122B TP1    12288+4096           16    64       2.957ms       N/A       3.509ms     1.19x     N/A
-397B/122B TP1    6144+2048            16    64       1.500ms       N/A       1.700ms     1.13x     N/A
-397B/122B TP1    4096+4096            16    64       1.679ms       N/A       1.702ms     1.01x     N/A
-397B/122B TP1    2048+6144            16    64       1.673ms       N/A       1.699ms     1.02x     N/A
-397B/122B TP1    1024+7168            16    64       1.637ms       N/A       1.698ms     1.04x     N/A
-397B/122B TP1    8192x4               16    64       5.881ms       N/A       7.281ms     1.24x     N/A
-397B/122B TP1    4096x8               16    64       5.896ms       N/A       7.145ms     1.21x     N/A
-397B/122B TP1    2048x4               16    64       1.490ms       N/A       1.707ms     1.15x     N/A
-397B/122B TP1    1024x8               16    64       1.512ms       N/A       1.687ms     1.12x     N/A
+Qwen3.8 Max / Qwen3.5 397B TP1 1x32768              16    64       6.652ms       N/A       7.339ms     1.10x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1x16384              16    64       3.338ms       N/A       3.548ms     1.06x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1x8192               16    64       1.684ms       N/A       1.708ms     1.01x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1x4096               16    64       0.851ms       N/A       0.894ms     1.05x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1x2048               16    64       0.441ms       N/A       0.476ms     1.08x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 28672+4096           16    64       5.922ms       N/A       7.292ms     1.23x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 24576+8192           16    64       5.904ms       N/A       7.301ms     1.24x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 16384+16384          16    64       6.696ms       N/A       7.297ms     1.09x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 8192+24576           16    64       6.697ms       N/A       7.320ms     1.09x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 4096+28672           16    64       6.650ms       N/A       7.344ms     1.10x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 12288+4096           16    64       2.969ms       N/A       3.514ms     1.18x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 6144+2048            16    64       1.498ms       N/A       1.698ms     1.13x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 4096+4096            16    64       1.693ms       N/A       1.696ms     1.00x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 2048+6144            16    64       1.673ms       N/A       1.697ms     1.01x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1024+7168            16    64       1.638ms       N/A       1.701ms     1.04x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 8192x4               16    64       5.890ms       N/A       7.261ms     1.23x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 4096x8               16    64       5.851ms       N/A       7.123ms     1.22x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 2048x4               16    64       1.504ms       N/A       1.702ms     1.13x     N/A  
+Qwen3.8 Max / Qwen3.5 397B TP1 1024x8               16    64       1.513ms       N/A       1.692ms     1.12x     N/A  
 
-35B/9B/4B TP1    1x32768              16    32       3.280ms       N/A       3.838ms     1.17x     N/A
-35B/9B/4B TP1    1x16384              16    32       1.671ms       N/A       1.845ms     1.10x     N/A
-35B/9B/4B TP1    1x8192               16    32       0.847ms       N/A       0.920ms     1.09x     N/A
-35B/9B/4B TP1    1x4096               16    32       0.438ms       N/A       0.496ms     1.13x     N/A
-35B/9B/4B TP1    1x2048               16    32       0.227ms       N/A       0.258ms     1.14x     N/A
-35B/9B/4B TP1    28672+4096           16    32       2.943ms       N/A       3.803ms     1.29x     N/A
-35B/9B/4B TP1    24576+8192           16    32       3.318ms       N/A       3.885ms     1.17x     N/A
-35B/9B/4B TP1    16384+16384          16    32       3.294ms       N/A       4.017ms     1.22x     N/A
-35B/9B/4B TP1    8192+24576           16    32       3.299ms       N/A       3.989ms     1.21x     N/A
-35B/9B/4B TP1    4096+28672           16    32       3.309ms       N/A       4.055ms     1.23x     N/A
-35B/9B/4B TP1    12288+4096           16    32       1.683ms       N/A       1.880ms     1.12x     N/A
-35B/9B/4B TP1    6144+2048            16    32       0.849ms       N/A       0.937ms     1.10x     N/A
-35B/9B/4B TP1    4096+4096            16    32       0.846ms       N/A       0.963ms     1.14x     N/A
-35B/9B/4B TP1    2048+6144            16    32       0.846ms       N/A       0.962ms     1.14x     N/A
-35B/9B/4B TP1    1024+7168            16    32       0.842ms       N/A       0.972ms     1.16x     N/A
-35B/9B/4B TP1    8192x4               16    32       3.310ms       N/A       3.745ms     1.13x     N/A
-35B/9B/4B TP1    4096x8               16    32       2.943ms       N/A       3.722ms     1.26x     N/A
-35B/9B/4B TP1    2048x4               16    32       0.848ms       N/A       0.913ms     1.08x     N/A
-35B/9B/4B TP1    1024x8               16    32       0.761ms       N/A       0.932ms     1.23x     N/A
+Qwen3.5 35B/9B/4B TP1          1x32768              16    32       3.324ms       N/A       3.836ms     1.15x     N/A  
+Qwen3.5 35B/9B/4B TP1          1x16384              16    32       1.668ms       N/A       1.840ms     1.10x     N/A  
+Qwen3.5 35B/9B/4B TP1          1x8192               16    32       0.849ms       N/A       0.923ms     1.09x     N/A  
+Qwen3.5 35B/9B/4B TP1          1x4096               16    32       0.438ms       N/A       0.498ms     1.14x     N/A  
+Qwen3.5 35B/9B/4B TP1          1x2048               16    32       0.225ms       N/A       0.261ms     1.16x     N/A  
+Qwen3.5 35B/9B/4B TP1          28672+4096           16    32       2.930ms       N/A       3.786ms     1.29x     N/A  
+Qwen3.5 35B/9B/4B TP1          24576+8192           16    32       3.333ms       N/A       3.867ms     1.16x     N/A  
+Qwen3.5 35B/9B/4B TP1          16384+16384          16    32       3.314ms       N/A       3.995ms     1.21x     N/A  
+Qwen3.5 35B/9B/4B TP1          8192+24576           16    32       3.270ms       N/A       3.986ms     1.22x     N/A  
+Qwen3.5 35B/9B/4B TP1          4096+28672           16    32       3.323ms       N/A       4.041ms     1.22x     N/A  
+Qwen3.5 35B/9B/4B TP1          12288+4096           16    32       1.659ms       N/A       1.870ms     1.13x     N/A  
+Qwen3.5 35B/9B/4B TP1          6144+2048            16    32       0.849ms       N/A       0.942ms     1.11x     N/A  
+Qwen3.5 35B/9B/4B TP1          4096+4096            16    32       0.847ms       N/A       0.968ms     1.14x     N/A  
+Qwen3.5 35B/9B/4B TP1          2048+6144            16    32       0.846ms       N/A       0.964ms     1.14x     N/A  
+Qwen3.5 35B/9B/4B TP1          1024+7168            16    32       0.835ms       N/A       0.975ms     1.17x     N/A  
+Qwen3.5 35B/9B/4B TP1          8192x4               16    32       3.307ms       N/A       3.711ms     1.12x     N/A  
+Qwen3.5 35B/9B/4B TP1          4096x8               16    32       2.902ms       N/A       3.684ms     1.27x     N/A  
+Qwen3.5 35B/9B/4B TP1          2048x4               16    32       0.849ms       N/A       0.914ms     1.08x     N/A  
+Qwen3.5 35B/9B/4B TP1          1024x8               16    32       0.762ms       N/A       0.930ms     1.22x     N/A  
 
-27B TP2          1x32768               8    24       2.649ms       N/A       2.953ms     1.12x     N/A
-27B TP2          1x16384               8    24       1.445ms       N/A       1.466ms     1.01x     N/A
-27B TP2          1x8192                8    24       0.791ms       N/A       0.743ms     0.94x     N/A
-27B TP2          1x4096                8    24       0.445ms       N/A       0.401ms     0.90x     N/A
-27B TP2          1x2048                8    24       0.258ms       N/A       0.229ms     0.88x     N/A
-27B TP2          28672+4096            8    24       2.624ms       N/A       2.980ms     1.14x     N/A
-27B TP2          24576+8192            8    24       2.495ms       N/A       3.005ms     1.20x     N/A
-27B TP2          16384+16384           8    24       2.598ms       N/A       2.998ms     1.15x     N/A
-27B TP2          8192+24576            8    24       2.588ms       N/A       3.032ms     1.17x     N/A
-27B TP2          4096+28672            8    24       2.605ms       N/A       3.038ms     1.17x     N/A
-27B TP2          12288+4096            8    24       1.258ms       N/A       1.491ms     1.18x     N/A
-27B TP2          6144+2048             8    24       0.642ms       N/A       0.759ms     1.18x     N/A
-27B TP2          4096+4096             8    24       0.766ms       N/A       0.765ms     1.00x     N/A
-27B TP2          2048+6144             8    24       0.774ms       N/A       0.765ms     0.99x     N/A
-27B TP2          1024+7168             8    24       0.765ms       N/A       0.767ms     1.00x     N/A
-27B TP2          8192x4                8    24       2.479ms       N/A       3.071ms     1.24x     N/A
-27B TP2          4096x8                8    24       2.102ms       N/A       2.951ms     1.40x     N/A
-27B TP2          2048x4                8    24       0.642ms       N/A       0.771ms     1.20x     N/A
-27B TP2          1024x8                8    24       0.558ms       N/A       0.757ms     1.36x     N/A
+Qwen3.8 27B TP2                1x32768               8    24       2.674ms       N/A       2.934ms     1.10x     N/A  
+Qwen3.8 27B TP2                1x16384               8    24       1.435ms       N/A       1.451ms     1.01x     N/A  
+Qwen3.8 27B TP2                1x8192                8    24       0.795ms       N/A       0.746ms     0.94x     N/A  
+Qwen3.8 27B TP2                1x4096                8    24       0.442ms       N/A       0.402ms     0.91x     N/A  
+Qwen3.8 27B TP2                1x2048                8    24       0.259ms       N/A       0.227ms     0.88x     N/A  
+Qwen3.8 27B TP2                28672+4096            8    24       2.618ms       N/A       2.967ms     1.13x     N/A  
+Qwen3.8 27B TP2                24576+8192            8    24       2.507ms       N/A       2.989ms     1.19x     N/A  
+Qwen3.8 27B TP2                16384+16384           8    24       2.589ms       N/A       3.023ms     1.17x     N/A  
+Qwen3.8 27B TP2                8192+24576            8    24       2.595ms       N/A       3.003ms     1.16x     N/A  
+Qwen3.8 27B TP2                4096+28672            8    24       2.613ms       N/A       3.029ms     1.16x     N/A  
+Qwen3.8 27B TP2                12288+4096            8    24       1.262ms       N/A       1.490ms     1.18x     N/A  
+Qwen3.8 27B TP2                6144+2048             8    24       0.640ms       N/A       0.764ms     1.19x     N/A  
+Qwen3.8 27B TP2                4096+4096             8    24       0.768ms       N/A       0.772ms     1.00x     N/A  
+Qwen3.8 27B TP2                2048+6144             8    24       0.775ms       N/A       0.771ms     0.99x     N/A  
+Qwen3.8 27B TP2                1024+7168             8    24       0.772ms       N/A       0.770ms     1.00x     N/A  
+Qwen3.8 27B TP2                8192x4                8    24       2.505ms       N/A       3.036ms     1.21x     N/A  
+Qwen3.8 27B TP2                4096x8                8    24       2.115ms       N/A       2.929ms     1.38x     N/A  
+Qwen3.8 27B TP2                2048x4                8    24       0.640ms       N/A       0.776ms     1.21x     N/A  
+Qwen3.8 27B TP2                1024x8                8    24       0.552ms       N/A       0.760ms     1.38x     N/A  
 
-27B TP1          1x32768              16    48       5.103ms       N/A       5.539ms     1.09x     N/A
-27B TP1          1x16384              16    48       2.638ms       N/A       2.634ms     1.00x     N/A
-27B TP1          1x8192               16    48       1.448ms       N/A       1.279ms     0.88x     N/A
-27B TP1          1x4096               16    48       0.780ms       N/A       0.666ms     0.85x     N/A
-27B TP1          1x2048               16    48       0.433ms       N/A       0.360ms     0.83x     N/A
-27B TP1          28672+4096           16    48       5.114ms       N/A       5.400ms     1.06x     N/A
-27B TP1          24576+8192           16    48       5.044ms       N/A       5.362ms     1.06x     N/A
-27B TP1          16384+16384          16    48       5.057ms       N/A       5.414ms     1.07x     N/A
-27B TP1          8192+24576           16    48       5.055ms       N/A       5.497ms     1.09x     N/A
-27B TP1          4096+28672           16    48       5.075ms       N/A       5.562ms     1.10x     N/A
-27B TP1          12288+4096           16    48       2.530ms       N/A       2.606ms     1.03x     N/A
-27B TP1          6144+2048            16    48       1.277ms       N/A       1.291ms     1.01x     N/A
-27B TP1          4096+4096            16    48       1.279ms       N/A       1.305ms     1.02x     N/A
-27B TP1          2048+6144            16    48       1.354ms       N/A       1.311ms     0.97x     N/A
-27B TP1          1024+7168            16    48       1.400ms       N/A       1.324ms     0.95x     N/A
-27B TP1          8192x4               16    48       4.272ms       N/A       5.358ms     1.25x     N/A
-27B TP1          4096x8               16    48       4.285ms       N/A       5.346ms     1.25x     N/A
-27B TP1          2048x4               16    48       1.092ms       N/A       1.319ms     1.21x     N/A
-27B TP1          1024x8               16    48       1.101ms       N/A       1.345ms     1.22x     N/A
+Qwen3.8 27B TP1                1x32768              16    48       5.098ms       N/A       5.497ms     1.08x     N/A  
+Qwen3.8 27B TP1                1x16384              16    48       2.642ms       N/A       2.694ms     1.02x     N/A  
+Qwen3.8 27B TP1                1x8192               16    48       1.435ms       N/A       1.348ms     0.94x     N/A  
+Qwen3.8 27B TP1                1x4096               16    48       0.782ms       N/A       0.702ms     0.90x     N/A  
+Qwen3.8 27B TP1                1x2048               16    48       0.432ms       N/A       0.373ms     0.86x     N/A  
+Qwen3.8 27B TP1                28672+4096           16    48       5.120ms       N/A       5.514ms     1.08x     N/A  
+Qwen3.8 27B TP1                24576+8192           16    48       5.043ms       N/A       5.557ms     1.10x     N/A  
+Qwen3.8 27B TP1                16384+16384          16    48       5.023ms       N/A       5.535ms     1.10x     N/A  
+Qwen3.8 27B TP1                8192+24576           16    48       5.053ms       N/A       5.526ms     1.09x     N/A  
+Qwen3.8 27B TP1                4096+28672           16    48       5.098ms       N/A       5.562ms     1.09x     N/A  
+Qwen3.8 27B TP1                12288+4096           16    48       2.505ms       N/A       2.733ms     1.09x     N/A  
+Qwen3.8 27B TP1                6144+2048            16    48       1.280ms       N/A       1.366ms     1.07x     N/A  
+Qwen3.8 27B TP1                4096+4096            16    48       1.289ms       N/A       1.349ms     1.05x     N/A  
+Qwen3.8 27B TP1                2048+6144            16    48       1.346ms       N/A       1.341ms     1.00x     N/A  
+Qwen3.8 27B TP1                1024+7168            16    48       1.396ms       N/A       1.348ms     0.97x     N/A  
+Qwen3.8 27B TP1                8192x4               16    48       4.277ms       N/A       5.195ms     1.21x     N/A  
+Qwen3.8 27B TP1                4096x8               16    48       4.284ms       N/A       5.028ms     1.17x     N/A  
+Qwen3.8 27B TP1                2048x4               16    48       1.090ms       N/A       1.276ms     1.17x     N/A  
+Qwen3.8 27B TP1                1024x8               16    48       1.089ms       N/A       1.252ms     1.15x     N/A  
 
-2B/0.8B TP1      1x32768              16    16       1.841ms       N/A       2.284ms     1.24x     N/A
-2B/0.8B TP1      1x16384              16    16       0.996ms       N/A       1.191ms     1.20x     N/A
-2B/0.8B TP1      1x8192               16    16       0.559ms       N/A       0.610ms     1.09x     N/A
-2B/0.8B TP1      1x4096               16    16       0.314ms       N/A       0.314ms     1.00x     N/A
-2B/0.8B TP1      1x2048               16    16       0.160ms       N/A       0.163ms     1.02x     N/A
-2B/0.8B TP1      28672+4096           16    16       1.856ms       N/A       2.184ms     1.18x     N/A
-2B/0.8B TP1      24576+8192           16    16       1.821ms       N/A       2.097ms     1.15x     N/A
-2B/0.8B TP1      16384+16384          16    16       1.652ms       N/A       1.940ms     1.17x     N/A
-2B/0.8B TP1      8192+24576           16    16       1.830ms       N/A       2.095ms     1.14x     N/A
-2B/0.8B TP1      4096+28672           16    16       1.840ms       N/A       2.184ms     1.19x     N/A
-2B/0.8B TP1      12288+4096           16    16       1.002ms       N/A       1.054ms     1.05x     N/A
-2B/0.8B TP1      6144+2048            16    16       0.549ms       N/A       0.551ms     1.00x     N/A
-2B/0.8B TP1      4096+4096            16    16       0.430ms       N/A       0.511ms     1.19x     N/A
-2B/0.8B TP1      2048+6144            16    16       0.549ms       N/A       0.559ms     1.02x     N/A
-2B/0.8B TP1      1024+7168            16    16       0.536ms       N/A       0.581ms     1.09x     N/A
-2B/0.8B TP1      8192x4               16    16       1.637ms       N/A       2.028ms     1.24x     N/A
-2B/0.8B TP1      4096x8               16    16       1.639ms       N/A       1.904ms     1.16x     N/A
-2B/0.8B TP1      2048x4               16    16       0.431ms       N/A       0.536ms     1.24x     N/A
-2B/0.8B TP1      1024x8               16    16       0.436ms       N/A       0.515ms     1.18x     N/A
+Qwen3.5 2B/0.8B TP1            1x32768              16    16       1.839ms       N/A       2.315ms     1.26x     N/A  
+Qwen3.5 2B/0.8B TP1            1x16384              16    16       0.997ms       N/A       1.181ms     1.18x     N/A  
+Qwen3.5 2B/0.8B TP1            1x8192               16    16       0.565ms       N/A       0.607ms     1.07x     N/A  
+Qwen3.5 2B/0.8B TP1            1x4096               16    16       0.313ms       N/A       0.313ms     1.00x     N/A  
+Qwen3.5 2B/0.8B TP1            1x2048               16    16       0.159ms       N/A       0.168ms     1.06x     N/A  
+Qwen3.5 2B/0.8B TP1            28672+4096           16    16       1.860ms       N/A       2.229ms     1.20x     N/A  
+Qwen3.5 2B/0.8B TP1            24576+8192           16    16       1.832ms       N/A       2.145ms     1.17x     N/A  
+Qwen3.5 2B/0.8B TP1            16384+16384          16    16       1.658ms       N/A       1.988ms     1.20x     N/A  
+Qwen3.5 2B/0.8B TP1            8192+24576           16    16       1.826ms       N/A       2.138ms     1.17x     N/A  
+Qwen3.5 2B/0.8B TP1            4096+28672           16    16       1.840ms       N/A       2.225ms     1.21x     N/A  
+Qwen3.5 2B/0.8B TP1            12288+4096           16    16       1.004ms       N/A       1.102ms     1.10x     N/A  
+Qwen3.5 2B/0.8B TP1            6144+2048            16    16       0.553ms       N/A       0.555ms     1.00x     N/A  
+Qwen3.5 2B/0.8B TP1            4096+4096            16    16       0.428ms       N/A       0.508ms     1.19x     N/A  
+Qwen3.5 2B/0.8B TP1            2048+6144            16    16       0.557ms       N/A       0.556ms     1.00x     N/A  
+Qwen3.5 2B/0.8B TP1            1024+7168            16    16       0.537ms       N/A       0.578ms     1.08x     N/A  
+Qwen3.5 2B/0.8B TP1            8192x4               16    16       1.635ms       N/A       2.090ms     1.28x     N/A  
+Qwen3.5 2B/0.8B TP1            4096x8               16    16       1.635ms       N/A       1.965ms     1.20x     N/A  
+Qwen3.5 2B/0.8B TP1            2048x4               16    16       0.430ms       N/A       0.539ms     1.25x     N/A  
+Qwen3.5 2B/0.8B TP1            1024x8               16    16       0.433ms       N/A       0.520ms     1.20x     N/A  
 
-Sym h32          1x32768              32    32       3.277ms       N/A       3.865ms     1.18x     N/A
-Sym h32          1x16384              32    32       1.673ms       N/A       1.952ms     1.17x     N/A
-Sym h32          1x8192               32    32       0.852ms       N/A       0.974ms     1.14x     N/A
-Sym h32          1x4096               32    32       0.440ms       N/A       0.498ms     1.13x     N/A
-Sym h32          1x2048               32    32       0.235ms       N/A       0.265ms     1.13x     N/A
-Sym h32          28672+4096           32    32       2.939ms       N/A       3.867ms     1.32x     N/A
-Sym h32          24576+8192           32    32       3.285ms       N/A       3.950ms     1.20x     N/A
-Sym h32          16384+16384          32    32       3.250ms       N/A       4.089ms     1.26x     N/A
-Sym h32          8192+24576           32    32       3.262ms       N/A       4.068ms     1.25x     N/A
-Sym h32          4096+28672           32    32       3.277ms       N/A       4.129ms     1.26x     N/A
-Sym h32          12288+4096           32    32       1.661ms       N/A       1.988ms     1.20x     N/A
-Sym h32          6144+2048            32    32       0.845ms       N/A       0.994ms     1.18x     N/A
-Sym h32          4096+4096            32    32       0.844ms       N/A       1.022ms     1.21x     N/A
-Sym h32          2048+6144            32    32       0.847ms       N/A       1.016ms     1.20x     N/A
-Sym h32          1024+7168            32    32       0.842ms       N/A       1.028ms     1.22x     N/A
-Sym h32          8192x4               32    32       3.282ms       N/A       3.827ms     1.17x     N/A
-Sym h32          4096x8               32    32       2.911ms       N/A       3.807ms     1.31x     N/A
-Sym h32          2048x4               32    32       0.846ms       N/A       0.967ms     1.14x     N/A
-Sym h32          1024x8               32    32       0.765ms       N/A       0.977ms     1.28x     N/A
+Sym h32                        1x32768              32    32       3.312ms       N/A       3.885ms     1.17x     N/A  
+Sym h32                        1x16384              32    32       1.671ms       N/A       1.965ms     1.18x     N/A  
+Sym h32                        1x8192               32    32       0.856ms       N/A       0.977ms     1.14x     N/A  
+Sym h32                        1x4096               32    32       0.441ms       N/A       0.503ms     1.14x     N/A  
+Sym h32                        1x2048               32    32       0.236ms       N/A       0.272ms     1.15x     N/A  
+Sym h32                        28672+4096           32    32       2.930ms       N/A       3.873ms     1.32x     N/A  
+Sym h32                        24576+8192           32    32       3.295ms       N/A       3.945ms     1.20x     N/A  
+Sym h32                        16384+16384          32    32       3.276ms       N/A       4.088ms     1.25x     N/A  
+Sym h32                        8192+24576           32    32       3.261ms       N/A       4.066ms     1.25x     N/A  
+Sym h32                        4096+28672           32    32       3.298ms       N/A       4.123ms     1.25x     N/A  
+Sym h32                        12288+4096           32    32       1.647ms       N/A       1.999ms     1.21x     N/A  
+Sym h32                        6144+2048            32    32       0.848ms       N/A       0.992ms     1.17x     N/A  
+Sym h32                        4096+4096            32    32       0.849ms       N/A       1.026ms     1.21x     N/A  
+Sym h32                        2048+6144            32    32       0.850ms       N/A       1.016ms     1.19x     N/A  
+Sym h32                        1024+7168            32    32       0.845ms       N/A       1.029ms     1.22x     N/A  
+Sym h32                        8192x4               32    32       3.275ms       N/A       3.834ms     1.17x     N/A  
+Sym h32                        4096x8               32    32       2.874ms       N/A       3.810ms     1.33x     N/A  
+Sym h32                        2048x4               32    32       0.843ms       N/A       0.968ms     1.15x     N/A  
+Sym h32                        1024x8               32    32       0.762ms       N/A       0.978ms     1.28x     N/A  
 
-==============================================================================================================
+==========================================================================================================================
 
 >>> BACKWARD BENCHMARKS
 Model Config   SeqLen       h_qk  h_v #seq    flash_qla [bwd]   FLA [bwd]    Speedup
 ------------------------------------------------------------------------------------
-hk32_hv32      8k_1seq        32   32    1       2.340ms     2.556ms     1.09x
-hk32_hv32      8k_2seq        32   32    2       2.265ms     2.592ms     1.14x
-hk32_hv32      8k_4seq        32   32    4       2.276ms     2.552ms     1.12x
-hk32_hv32      8k_8seq        32   32    8       2.356ms     2.536ms     1.08x
-hk32_hv32      32k_1seq       32   32    1       9.382ms    10.425ms     1.11x
-hk32_hv32      32k_2seq       32   32    2       9.307ms    10.719ms     1.15x
-hk32_hv32      32k_4seq       32   32    4       9.068ms    10.101ms     1.11x
-hk32_hv32      32k_8seq       32   32    8       9.110ms    10.186ms     1.12x
+hk32_hv32      8k_1seq        32   32    1       2.361ms     2.608ms     1.10x 
+hk32_hv32      8k_2seq        32   32    2       2.279ms     2.576ms     1.13x 
+hk32_hv32      8k_4seq        32   32    4       2.273ms     2.556ms     1.12x 
+hk32_hv32      8k_8seq        32   32    8       2.375ms     2.558ms     1.08x 
+hk32_hv32      32k_1seq       32   32    1       9.417ms    10.500ms     1.12x 
+hk32_hv32      32k_2seq       32   32    2       9.442ms    10.741ms     1.14x 
+hk32_hv32      32k_4seq       32   32    4       9.134ms    10.051ms     1.10x 
+hk32_hv32      32k_8seq       32   32    8       9.167ms    10.141ms     1.11x 
 
-hk16_hv16      8k_1seq        16   16    1       1.319ms     1.528ms     1.16x
-hk16_hv16      8k_2seq        16   16    2       1.340ms     1.480ms     1.10x
-hk16_hv16      8k_4seq        16   16    4       1.352ms     1.429ms     1.06x
-hk16_hv16      8k_8seq        16   16    8       1.277ms     1.386ms     1.09x
-hk16_hv16      32k_1seq       16   16    1       4.778ms     5.921ms     1.24x
-hk16_hv16      32k_2seq       16   16    2       4.780ms     5.707ms     1.19x
-hk16_hv16      32k_4seq       16   16    4       4.806ms     5.524ms     1.15x
-hk16_hv16      32k_8seq       16   16    8       4.809ms     5.364ms     1.12x
+hk16_hv16      8k_1seq        16   16    1       1.323ms     1.520ms     1.15x 
+hk16_hv16      8k_2seq        16   16    2       1.348ms     1.459ms     1.08x 
+hk16_hv16      8k_4seq        16   16    4       1.356ms     1.404ms     1.04x 
+hk16_hv16      8k_8seq        16   16    8       1.271ms     1.327ms     1.04x 
+hk16_hv16      32k_1seq       16   16    1       4.798ms     5.912ms     1.23x 
+hk16_hv16      32k_2seq       16   16    2       4.797ms     5.529ms     1.15x 
+hk16_hv16      32k_4seq       16   16    4       4.817ms     5.366ms     1.11x 
+hk16_hv16      32k_8seq       16   16    8       4.803ms     5.156ms     1.07x 
 
-hk8_hv8        8k_1seq         8    8    1       0.737ms     1.055ms     1.43x
-hk8_hv8        8k_2seq         8    8    2       0.722ms     0.986ms     1.37x
-hk8_hv8        8k_4seq         8    8    4       0.768ms     0.910ms     1.18x
-hk8_hv8        8k_8seq         8    8    8       0.779ms     0.771ms     0.99x
-hk8_hv8        32k_1seq        8    8    1       2.523ms     3.972ms     1.57x
-hk8_hv8        32k_2seq        8    8    2       2.527ms     3.481ms     1.38x
-hk8_hv8        32k_4seq        8    8    4       2.556ms     2.961ms     1.16x
-hk8_hv8        32k_8seq        8    8    8       2.582ms     2.911ms     1.13x
+hk8_hv8        8k_1seq         8    8    1       0.742ms     1.056ms     1.42x 
+hk8_hv8        8k_2seq         8    8    2       0.723ms     0.986ms     1.36x 
+hk8_hv8        8k_4seq         8    8    4       0.774ms     0.909ms     1.17x 
+hk8_hv8        8k_8seq         8    8    8       0.782ms     0.772ms     0.99x 
+hk8_hv8        32k_1seq        8    8    1       2.523ms     3.978ms     1.58x 
+hk8_hv8        32k_2seq        8    8    2       2.531ms     3.482ms     1.38x 
+hk8_hv8        32k_4seq        8    8    4       2.554ms     2.968ms     1.16x 
+hk8_hv8        32k_8seq        8    8    8       2.578ms     2.904ms     1.13x 
 
-hk4_hv4        8k_1seq         4    4    1       0.414ms     0.860ms     2.08x
-hk4_hv4        8k_2seq         4    4    2       0.401ms     0.782ms     1.95x
-hk4_hv4        8k_4seq         4    4    4       0.413ms     0.698ms     1.69x
-hk4_hv4        8k_8seq         4    4    8       0.444ms     0.526ms     1.18x
-hk4_hv4        32k_1seq        4    4    1       1.347ms     3.148ms     2.34x
-hk4_hv4        32k_2seq        4    4    2       1.332ms     2.735ms     2.05x
-hk4_hv4        32k_4seq        4    4    4       1.355ms     1.878ms     1.39x
-hk4_hv4        32k_8seq        4    4    8       1.409ms     1.724ms     1.22x
+hk4_hv4        8k_1seq         4    4    1       0.413ms     0.861ms     2.09x 
+hk4_hv4        8k_2seq         4    4    2       0.401ms     0.781ms     1.95x 
+hk4_hv4        8k_4seq         4    4    4       0.416ms     0.696ms     1.67x 
+hk4_hv4        8k_8seq         4    4    8       0.445ms     0.524ms     1.18x 
+hk4_hv4        32k_1seq        4    4    1       1.350ms     3.195ms     2.37x 
+hk4_hv4        32k_2seq        4    4    2       1.332ms     2.725ms     2.05x 
+hk4_hv4        32k_4seq        4    4    4       1.355ms     1.883ms     1.39x 
+hk4_hv4        32k_8seq        4    4    8       1.411ms     1.727ms     1.22x 
 
 Benchmark Finished.

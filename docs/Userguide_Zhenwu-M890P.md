@@ -60,25 +60,23 @@ pip install -v .
 ### 3.1 Single card (1 × ZW-M890P)
 
 <p align="center">
-    <img src="../benchmark/fwd_bwd_latency_comparison_M890P.png" width="1000"/>
+    <img src="../assets/fwd_bwd_latency_comparison_M890P.png" width="1000"/>
 </p>
 
 - **Setup**: bf16, chunk 64, swa 0.75; CUDA-graph `do_bench`, 10 warmup / 100 repeats,
   mean latency. FlashQLA (auto CP) vs FLA-for-sail 0.5.2+v0.1.0 (non-CP). Bars show the
   geometric mean per config.
-- **Result**: geomean latency is 4–17% lower across the 9 forward configs and 11–41%
-  lower across the 4 backward configs; 187 of 203 points are faster than FLA-for-sail.
+- **Result**: geomean latency is 6–17% lower across the 9 forward configs and 10–41%
+  lower across the 4 backward configs; 186 of 203 points are faster than FLA-for-sail.
 - **Source**: [benchmark_results_M890P.txt](../benchmark/benchmark_results_M890P.txt)
-  (203 points). The FLA column is reused from an earlier run; FlashInfer is N/A (no PPU
-  package).
+  (203 points). FlashInfer is N/A (its PPU build does not support GDN prefill).
 
-Reproduce (cold caches; auto CP is on by default — `--no-cp` / `--force-intra-cp` override
-it, and `--skip-fla` drops the FLA column):
+Reproduce (cold caches; auto CP is on by default — `--no-cp` disables it, and
+`--skip-fla` drops the FLA column):
 
 ```bash
 python benchmark/bench_gated_delta_rule.py > benchmark/benchmark_results_M890P.txt
-python benchmark/plot_latency_comparison.py                  # regenerate the figure
-python -m pytest tests/test_sm89_ppu.py -m "not slow" -q      # correctness
+python -m pytest tests/test_m890p_ppu.py -m "not slow" -q      # correctness
 ```
 
 > Note: results are measured with cold caches. After any kernel code change, clear the
@@ -97,15 +95,15 @@ python -m pytest tests/test_sm89_ppu.py -m "not slow" -q      # correctness
 
 | `qla_dual` ratio | vs `fla_kcp` | vs `qla_inter` | vs `naive_dual` |
 |---|---|---|---|
-| INFER | 0.95–1.77× | 0.94–2.02× | 0.94–1.77× |
-| TRAIN | 1.05–1.61× | 1.01–2.19× | 0.94–1.38× |
+| INFER | 0.94–1.76× | 0.96–2.03× | 1.07–1.78× |
+| TRAIN | 1.05–1.60× | 1.01–2.18× | 1.03–1.37× |
 
 - **N/A**: `fla_kcp` backward is unavailable for `h16/32 GQA` and `h16/64 GQA` — the same
   12 rows left blank in the H200 table.
 - **Scope**: benchmark numbers exist for world size 8 only. World sizes 2/3/4 are validated
   by correctness tests against an fp64 reference, not benchmarked.
 
-Reproduce (cold caches; intra CP is forced on unless `--auto-intra-cp` is given). Pin idle
+Reproduce (cold caches; intra CP is always forced on). Pin idle
 cards on shared boards; on PPU, `CUDA_VISIBLE_DEVICES` takes a comma-separated list — a
 range such as `0-7` collapses to a single device:
 
@@ -147,7 +145,7 @@ build does not yet support GDN prefill, so its baseline column remains N/A.
   not another GPU kernel.
 - Pass condition: relative L2 error `‖out − ref‖₂ / ‖ref‖₂ ≤ 0.02` (`RTOL` in
   `tests/gdr_common.py`). Padded columns must be NaN-free and are excluded from the norm.
-- Data: bf16 by default, fp16 in `test_sm89_ppu.py`; head dim 128 for K and V, chunk 64.
+- Data: bf16 by default, fp16 in `test_m890p_ppu.py`; head dim 128 for K and V, chunk 64.
 
 **Per-file scope**
 
@@ -157,8 +155,8 @@ build does not yet support GDN prefill, so its baseline column remains N/A.
 | `test_cp_context.py` | intra / inter / inter+intra partition layouts against reference contexts |
 | `test_cp_kernels.py` | CP kernels one by one: warmup (incl. bidirectional), initial/terminal state correction, card-state aggregation |
 | `test_cp_e2e.py` | end-to-end multi-card CP at world sizes 2/3/4, inter and inter+intra, one process per card (NCCL) |
-| `test_sm89_ppu.py` | PPU dispatch, calibrated auto-CP, fp16 autograd, varlen `dg` and padding, forced-CP gradients |
-| `test_gdn_verify.py` | single-chunk verify / reconstruct kernels against a vectorized recurrent reference — Blackwell-only, so the whole module skips on sm89 |
+| `test_m890p_ppu.py` | PPU dispatch, calibrated auto-CP, fp16 autograd, varlen `dg` and padding, forced-CP gradients |
+| `test_gdn_verify.py` | single-chunk verify / reconstruct kernels against a vectorized recurrent reference — Blackwell-only, so the whole module skips on M890P |
 
 **Run**
 
@@ -167,13 +165,14 @@ pytest tests/ -m "not slow" -q    # single card
 pytest tests/test_cp_e2e.py -q    # needs >= 2 visible cards, spawns one process per card
 ```
 
-**Result**: the full suite passes on M890P — 639 passed, 0 failed. Single card: 587 passed,
-76 skipped (the Blackwell-only GDN verify/reconstruct module); multi-card: all 52 cases pass
-on 4 cards (ws 2/3/4, inter and inter+intra).
+**Result**: the full suite passes on M890P — single card: 974 passed, 379 skipped,
+0 failed (skips are capability-gated cases for other archs, including the Blackwell-only
+GDN verify/reconstruct module); multi-card: all 64 CP e2e cases pass (ws 2/3/4, inter and
+inter+intra).
 
 Cases are gated by capability (`tests/arch_utils.py`): a test runs only when the detected arch
-supports what it needs, otherwise it is skipped with a reason. `-m "not slow"` drops the two
-1000-iteration determinism tests; omit it for a full run.
+supports what it needs, otherwise it is skipped with a reason. `-m "not slow"` drops the slow
+cases (multi-card e2e, long-memory and determinism stress, warmup smoke); omit it for a full run.
 
 ## 5. Known limitations
 
@@ -181,5 +180,5 @@ supports what it needs, otherwise it is skipped with a reason. `-m "not slow"` d
   both dense (one sequence) and varlen (packed variable-length sequences) inputs. Other head
   dims, chunk sizes or dtypes are untested.
 - **Tooling**: on PPU the compute version comes from TileLang-for-sail's hgcc interface
-  (`tilelang.contrib.hgcc`, `ppu_15` → sm89)
+  (`tilelang.contrib.hgcc`, `ppu_15` → M890P)
 - **AIU**: active only under the native `auto` target; forced targets disable it.
