@@ -200,10 +200,7 @@ def chunk_gated_delta_rule_bwd(
         dh0 = None
     else:
         if cp_context.is_intra:
-            idx = cp_context.seq_map_r2c_long
-            if idx is None:
-                idx = cp_context.seq_map_r2c[:-1].long()
-            dh0 = dh0[idx]
+            dh0 = dh0[cp_context.seq_map_r2c[:-1].long()]
         if cp_context.is_inter and not cp_context.is_first_rank:
             dh0[0] = 0
 

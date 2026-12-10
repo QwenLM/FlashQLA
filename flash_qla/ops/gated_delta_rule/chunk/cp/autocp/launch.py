@@ -76,9 +76,6 @@ def _hopper_fwd_pick(shape: LaunchShape) -> int:
 
 _HOPPER_FWD = Rule((32, 64, 128), _hopper_fwd_pick)
 
-# ppu/fused_fwd.py:576-582 picks the same 0.7*P three-way rule as hopper.
-_PPU_FWD = Rule((32, 64, 128), _hopper_fwd_pick)
-
 
 @functools.lru_cache(maxsize=2)
 def _correction_selector(backend: str):
@@ -113,10 +110,6 @@ _CORRECTION_RULES = {
 }
 
 BLOCK_DV = {
-    "ppu": {
-        "fused_fwd": _PPU_FWD,
-        "correct_h0": 32, "correct_dht": 32,       # ppu/cp_fwd.py:312
-    },
     "hopper": {
         "fused_fwd": _HOPPER_FWD,                    # hopper/fused_fwd.py:730-736
         "correct_h0": _CORRECTION_RULES["hopper"], "correct_dht": _CORRECTION_RULES["hopper"],
@@ -128,6 +121,12 @@ BLOCK_DV = {
     "blackwell_sm120": {
         "fused_fwd": 128,                            # blackwell_sm120/fused_fwd.py:726
         "correct_h0": 32, "correct_dht": 32,         # blackwell_sm120/cp_fwd.py:282
+    },
+    # ppu correction has no launch-time selector: block_DV=32 with bf16x3 baked
+    # into the kernel, so it is a fixed int like sm120, not _CORRECTION_RULES.
+    "ppu": {
+        "fused_fwd": _HOPPER_FWD,                    # ppu/fused_fwd.py:576-582, same 0.7*P rule
+        "correct_h0": 32, "correct_dht": 32,         # ppu/cp_fwd.py:312
     },
 }
 
