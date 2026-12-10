@@ -550,12 +550,6 @@ def _calc_inter_cp_seqs_zigzag(
 # ---------------------------------------------------------------------------
 AUTOCP_MODEL = is_calibrated(ARCH)
 
-# m890p.csv is fitted on end-to-end step times over a measured S grid, so no margin
-# compensation; the fixed S ladder reaches the small-S optima the wave grid misses.
-AUTOCP_MARGIN = 0.0 if ARCH == "m890p" else 0.05
-AUTOCP_MAX_EVALS = 24 if ARCH == "m890p" else 3
-AUTOCP_LADDER = 1.5 if ARCH == "m890p" else None
-
 
 def _search_intra_cp_m890p(num_chunks: list[int], H: int, cap: int) -> int:
     # cost(m) = tail_waste + BETA*partitions; tail_waste = ceil(grid/P)*P/grid - 1
@@ -710,7 +704,6 @@ def _calc_intra_cp_seqs(
         use_cp, max_local_chunks = autocp_decide(
             num_chunks=num_chunks, num_v_heads=num_v_heads,
             P=MULTI_PROCESSOR_COUNT, chunk=chunk_size, is_train=is_train, g=g,
-            margin=AUTOCP_MARGIN, max_evals=AUTOCP_MAX_EVALS, ladder=AUTOCP_LADDER,
         )
     else:
         warnings.warn(

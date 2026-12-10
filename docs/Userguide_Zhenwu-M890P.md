@@ -23,8 +23,9 @@ Besides same algorithm built on FlashQLA's fused-kernel design and auto-CP frame
   reductions and STG.128 stores cut fragment round-trips and redundant passes.
 - **Shared-memory merging with explicit tail masking** — the working set fits the smaller
   shared memory, with bit-identical outputs.
-- **Measurement-driven CP tuning** — a step-time-fitted model and a shared-kernel S
-  ladder find split optima the wave grid misses, with no per-shape recompilation.
+- **Measurement-driven CP tuning** — reuses the same auto-CP mechanism as the other
+  backends (occupancy-based wave candidates scored by a step-time latency model),
+  with the model coefficients pre-fitted on M890P.
 - **Single-writer `dg` write-back + padding-tail zeroing** — varlen stays correct, without
   write races.
 

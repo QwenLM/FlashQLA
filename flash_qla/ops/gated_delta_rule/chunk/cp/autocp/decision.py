@@ -5,7 +5,6 @@ from __future__ import annotations
 
 import functools
 import math
-from itertools import islice
 
 import torch
 
@@ -26,7 +25,6 @@ from .utils import (
 )
 
 MAX_EVALS = 3
-LADDER_BASE = 8
 
 
 @functools.lru_cache(maxsize=4)
@@ -57,24 +55,9 @@ def wave_candidates(chunks, H: int, P: int, min_S: int = MIN_LCP):
         if s <= min_S:
             return
 
-
-def ladder_candidates(chunks, min_S: int = MIN_LCP, ratio: float = 1.5):
-    # S = 8 * 1.5^k (iteratively rounded) up to cmax: a shape-independent ladder, so
-    # distinct S values (and their compiled kernels) are shared across shapes.
-    cmax = max(chunks)
-    if min_S > cmax:
-        return
-    out, s = {cmax}, LADDER_BASE
-    while s < cmax:
-        if s >= min_S:
-            out.add(s)
-        s = max(s + 1, round(s * ratio))
-    yield from sorted(out)
-
-
 def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
            coefs=None, coefs_path=None, P=None, chunk=None, margin=0.05,
-           is_train=True, min_S=MIN_LCP, max_evals=MAX_EVALS, candidates=None, ladder=None,
+           is_train=True, min_S=MIN_LCP, max_evals=MAX_EVALS, candidates=None,
            prune=True, debug=False, warmup_per_head=None, g=None, arch=None):
     if coefs is None:
         coefs = _default_coefs(coefs_path, arch or current_arch())
@@ -116,15 +99,6 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
 
     if candidates is not None:
         cands, budget = sorted(set(candidates)), len(candidates)
-    elif ladder:
-        # Measured T(S) optima live at a per-part sweet spot the wave grid cannot
-        # reach for small H (e.g. H=8 at 64k chunks needs w~190), so sweep S itself
-        # down a fixed ladder and keep the first three wave points for the
-        # under-filled regime. Truncation drops the largest S, i.e. the nearest
-        # no-split layouts, which the baseline prices anyway.
-        cands = set(islice(wave_candidates(chunks, H, P, min_S), 3))
-        cands.update(ladder_candidates(chunks, min_S, ladder))
-        cands, budget = sorted(cands), max(1, max_evals)
     else:
         cands, budget = wave_candidates(chunks, H, P, min_S), max(1, max_evals)
 
