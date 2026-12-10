@@ -66,10 +66,15 @@ pip install -v .
 - **Setup**: bf16, chunk 64, swa 0.75; CUDA-graph `do_bench`, 10 warmup / 100 repeats,
   mean latency. FlashQLA (auto CP) vs FLA-for-sail 0.5.2+v0.1.0 (non-CP). Bars show the
   geometric mean per config.
-- **Result**: geomean latency is 6–17% lower across the 9 forward configs and 10–41%
-  lower across the 4 backward configs; 186 of 203 points are faster than FLA-for-sail.
+- **Result**: per-config geomean latency vs FLA-for-sail spans −3%…+20% across the 9
+  forward configs and −2%…+50% across the 4 backward configs (negative = slower);
+  144 of 203 points are faster than FLA-for-sail.
 - **Source**: [benchmark_results_M890P.txt](../benchmark/benchmark_results_M890P.txt)
   (203 points). FlashInfer is N/A (its PPU build does not support GDN prefill).
+
+Some points are still slower than FLA-for-sail; joint optimization with the PPU TileLang
+team has identified further headroom, to be delivered in the next FlashQLA and TileLang
+releases.
 
 Reproduce (cold caches; auto CP is on by default — `--no-cp` disables it, and
 `--skip-fla` drops the FLA column):
@@ -95,8 +100,8 @@ python -m pytest tests/test_m890p_ppu.py -m "not slow" -q      # correctness
 
 | `qla_dual` ratio | vs `fla_kcp` | vs `qla_inter` | vs `naive_dual` |
 |---|---|---|---|
-| INFER | 0.54–2.20× | 0.58–2.64× | 1.05–1.80× |
-| TRAIN | 1.04–1.58× | 1.02–2.17× | 1.04–1.37× |
+| INFER | 0.62–1.62× | 0.82–1.85× | 0.93–1.67× |
+| TRAIN | 0.74–1.47× | 0.87–2.05× | 0.92–1.32× |
 
 - **N/A**: `fla_kcp` backward is unavailable for `h16/32 GQA` and `h16/64 GQA` — the same
   12 rows left blank in the H200 table.
