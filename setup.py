@@ -22,7 +22,10 @@ setup(
     long_description=open("README.md", encoding="utf8").read(),
     long_description_content_type="text/markdown",
     packages=find_packages(exclude=["tools", "tools.*"]),
-    package_data={"": ["coefs/*.csv"]},
+    package_data={
+        "": ["coefs/*.csv"],
+        "flash_qla.ops.gated_delta_rule.chunk.blackwell_sm120": ["grouped_prepare.cu"],
+    },
     license="MIT",
     python_requires=">=3.10",
     install_requires=[
