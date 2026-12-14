@@ -176,6 +176,9 @@ def tilelang_fused_chunk_gdr_bwd(
             a_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
             dp_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
             da_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
+            hi_fragment = T.alloc_fragment((block_S, block_S), dtype="uint16")
+            lo_fragment = T.alloc_fragment((block_S, block_S), dtype="uint16")
+            uint32_fragment = T.alloc_fragment((block_S, block_S), dtype="uint32")
             u_fragment = T.alloc_fragment((block_S, DK), dtype=accum_dtype)
             dq_fragment = T.alloc_fragment((block_S, DK), dtype=accum_dtype)
             db_fragment = T.alloc_fragment((block_S), dtype=accum_dtype)
@@ -550,11 +553,8 @@ def tilelang_fused_chunk_gdr_bwd(
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     da_fragment[j_s, j_t] *= mask_fragment[j_s, j_t]
                     p_fragment[j_s, j_t] *= dp_fragment[j_s, j_t]
-                T.copy(p_fragment, tmp_shared_1_1)
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    p_fragment[j_s, j_t] -= tmp_shared_1_1[j_t, j_s]
-                # the rowsum of p_fragment is deferred: it is folded into the
-                # a_fragment rowsum of step 12 (one reduce_sum instead of two).
+                # p is carried un-antisymmetrized into step 12, where the joint
+                # fp32 transpose covers both dg terms with one rowsum.
                 # dP = s * G * dPg  — merged 2 T.Parallel into 1
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     dp_fragment[j_s, j_t] *= mask_fragment[j_s, j_t] * scale
@@ -628,11 +628,49 @@ def tilelang_fused_chunk_gdr_bwd(
                 # dAb * Ab [ = G * dAg * Ab ]
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     a_fragment[j_s, j_t] *= b_shared[j_t]
-                # dg += sum((dAb * Ab) - (dAb * Ab)^T)
-                T.copy(a_fragment, tmp_shared_1_2)
+                # dg += sum((dAb * Ab + dPg * P) - (dAb * Ab + dPg * P)^T), one rowsum.
+                # Transposing fp32 through bf16 shared rounds the mantissa and can
+                # wipe out the antisymmetric difference (gradient vanishing), so
+                # bit-transpose the hi/lo uint16 halves of each fp32 instead.
                 for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] += dp_fragment[j_s, j_t] - tmp_shared_1_2[j_t, j_s]
-                # dg += sum(dPg * P) + sum((dAb * Ab) - (dAb * Ab)^T), one rowsum
+                    a_fragment[j_s, j_t] += dp_fragment[j_s, j_t]
+                for j_s, j_t in T.Parallel(block_S, block_S):
+                    x = T.reinterpret(a_fragment[j_s, j_t], dtype="uint32")
+                    lo_fragment[j_s, j_t] = x & 0xFFFF
+                    hi_fragment[j_s, j_t] = x >> 16
+                for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                    for j_t_vec in T.vectorized(2):
+                        tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                            hi_fragment[j_s, j_t * 2 + j_t_vec],
+                            dtype=qkva_dtype,
+                        )
+                for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                    for j_t_vec in T.vectorized(2):
+                        hi_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                            tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
+                            dtype="uint16",
+                        )
+                for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                    for j_t_vec in T.vectorized(2):
+                        tmp_shared_1_2[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                            lo_fragment[j_s, j_t * 2 + j_t_vec],
+                            dtype=qkva_dtype,
+                        )
+                for j_s, j_t in T.Parallel(block_S, block_S // 2):
+                    for j_t_vec in T.vectorized(2):
+                        lo_fragment[j_s, j_t * 2 + j_t_vec] = T.reinterpret(
+                            tmp_shared_1_2[j_t * 2 + j_t_vec, j_s],
+                            dtype="uint16",
+                        )
+                for j_s, j_t in T.Parallel(block_S, block_S):
+                    uint32_fragment[j_s, j_t] = (hi_fragment[j_s, j_t] << 16) + \
+                        lo_fragment[j_s, j_t]
+                    p_fragment[j_s, j_t] = T.reinterpret(
+                        uint32_fragment[j_s, j_t],
+                        dtype=accum_dtype,
+                    )
+                for j_s, j_t in T.Parallel(block_S, block_S):
+                    a_fragment[j_s, j_t] -= p_fragment[j_s, j_t]
                 T.reduce_sum(a_fragment, dg_fragment_2, dim=1, clear=False)
                 # Sg[S] dg
                 for j_s in T.Parallel(block_S):

@@ -3,7 +3,7 @@
 
 import torch
 
-from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compute_version as _compute_version
+from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compute_version as _compute_version, is_ppu
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
 compute_version = _compute_version()
@@ -15,8 +15,8 @@ compute_version = _compute_version()
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-# NVIDIA Ada also reports 8.9; the ppu backend is for Zhenwu M890P only.
-if compute_version == "8.9" and torch.cuda.get_device_name(0) == "ZW-M890P":
+if is_ppu() and compute_version == "8.9":
+    # For ZW-M890 series
     from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
     from .ppu import fused_gdr_dh, aggregate_card_state

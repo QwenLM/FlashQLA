@@ -16,10 +16,15 @@ def compute_version() -> str:
         pass
     try:
         if tilelang.contrib.hgcc.get_target_compute_version() == "1.5":
-            return "8.9"  # ppu_15 == Zhenwu M890P
+            return "8.9"  # ppu_15 == Zhenwu 1.5 series
     except Exception:
         pass
     raise ValueError("FlashQLA found no supported device")
+
+
+def is_ppu() -> bool:
+    import torch
+    return torch.cuda.is_available() and "ZW" in torch.cuda.get_device_name()
 
 
 __all__ = [
@@ -35,4 +40,5 @@ __all__ = [
     "tensor_cache",
     "input_guard",
     "compute_version",
+    "is_ppu",
 ]

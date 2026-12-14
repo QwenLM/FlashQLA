@@ -208,6 +208,67 @@ def test_bwd(
 
 
 # ---------------------------------------------------------------------------
+# Backward dg precision under strong decay
+# ---------------------------------------------------------------------------
+# Regression guard for the lossless fp32 transpose in fused_bwd (6e5d2ea).
+# With all heads decaying hard, M = dPg*Pg and M = dAb*Ab are nearly diagonal,
+# so dg = rowsum(M - M^T) is near zero and a lossy bf16 transpose breaks the
+# exact diagonal cancellation, leaving absolute noise that the mixed-decay
+# gate in make_inputs cannot expose (its g=0 head dominates the L2 norm).
+STRONG_DECAY_CONFIGS = [
+    pytest.param(1, 4096, 4, 4, False, None, id="dense-H4"),
+    pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], id="vl-padded"),
+]
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize(
+    "batch_size, num_tokens, num_k_heads, num_v_heads, varlen, cu_seqlens_list",
+    STRONG_DECAY_CONFIGS,
+)
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+@pytest.mark.parametrize("use_h0", [False, True], ids=["no_h0", "h0"])
+def test_bwd_dg_strong_decay(
+    batch_size, num_tokens, num_k_heads, num_v_heads,
+    varlen, cu_seqlens_list, state_v_first, use_h0,
+):
+    (
+        q, k, v, g, beta, do,
+        h0_ref, dht_ref, h0_qla, dht_qla,
+        cu_seqlens, scale,
+    ) = make_inputs(
+        batch_size, num_tokens, num_k_heads, num_v_heads,
+        varlen, cu_seqlens_list, use_h0, state_v_first,
+        strong_decay=True,
+    )
+
+    (
+        g_ref, o_ref, A_ref, h_ref, s_ref,
+        g_qla, A_qla, o_qla, h_qla, s_qla,
+    ) = _run_fwd(q, k, v, g, beta, scale, h0_ref, h0_qla, cu_seqlens,
+                 state_v_first, auto_cp=True, output_h=False)
+
+    (
+        dq_ref, dk_ref, dv_ref, db_ref, dg_ref, dh0_ref,
+        dq_qla, dk_qla, dv_qla, db_qla, dg_qla, dh0_qla,
+    ) = _run_bwd(q, k, v, g_ref, g_qla, beta, A_ref, A_qla, do,
+                 h0_ref, h0_qla, dht_ref, dht_qla, cu_seqlens, scale,
+                 state_v_first, auto_cp=True)
+
+    assert_relative(dg_qla, dg_ref, "dg_qla")
+    assert_relative(dq_qla, dq_ref, "dq_qla")
+    assert_relative(dk_qla, dk_ref, "dk_qla")
+    assert_relative(dv_qla, dv_ref, "dv_qla")
+    assert_relative(db_qla, db_ref, "db_qla")
+    if dht_ref is not None:
+        dh0_qla_cmp = (
+            dh0_qla.transpose(-1, -2)
+            if state_v_first else dh0_qla
+        )
+        assert_relative(dh0_qla_cmp, dh0_ref, "dh0_qla")
+
+
+# ---------------------------------------------------------------------------
 # Forward CP cache
 # ---------------------------------------------------------------------------
 # The cache only exists once intra CP has run, so force it on. e2e drives the cache

@@ -156,7 +156,7 @@ build does not yet support GDN prefill, so its baseline column remains N/A.
 
 | Test file | What it checks |
 |---|---|
-| `test_gdr_unit.py` | fused fwd/bwd: `o`, `h`, final state, `dq/dk/dv/dg/dbeta`, `dh0`; dense and varlen (sub-chunk, ragged, padded, GQA) from 128 to 32K tokens; CP cache on/off against fp64; 1000-iteration determinism |
+| `test_gdr_unit.py` | fused fwd/bwd: `o`, `h`, final state, `dq/dk/dv/dg/dbeta`, `dh0`; dense and varlen (sub-chunk, ragged, padded, GQA) from 128 to 32K tokens; CP cache on/off against fp64; 1000-iteration determinism; strong-decay `dg` regression |
 | `test_cp_context.py` | intra / inter / inter+intra partition layouts against reference contexts |
 | `test_cp_kernels.py` | CP kernels one by one: warmup (incl. bidirectional), initial/terminal state correction, card-state aggregation |
 | `test_cp_e2e.py` | end-to-end multi-card CP at world sizes 2/3/4, inter and inter+intra, one process per card (NCCL) |
@@ -170,10 +170,16 @@ pytest tests/ -m "not slow" -q    # single card
 pytest tests/test_cp_e2e.py -q    # needs >= 2 visible cards, spawns one process per card
 ```
 
-**Result**: the full suite passes on M890P — single card: 974 passed, 379 skipped,
+**Result**: the full suite passes on M890P — single card: 982 passed, 379 skipped,
 0 failed (skips are capability-gated cases for other archs, including the Blackwell-only
 GDN verify/reconstruct module); multi-card: all 64 CP e2e cases pass (ws 2/3/4, inter and
 inter+intra).
+
+The CP correction kernels use bf16x3 at 2e-2 (the strict 2e-5 tier is for the fp32
+corrections on SM90/SM100/SM103). Forcing 2e-5 on M890P: 324/336 pass; only `long64-b48`
+in `tests/test_cp_kernels.py` (one 64-chunk + 47 single-chunk sequences, the longest scan)
+fails across its 12 variants at 5.04e-5–6.77e-5, just 1.01×–1.35× its 5e-5 threshold.
+2e-2 is the deliberate accuracy/performance trade-off.
 
 Cases are gated by capability (`tests/arch_utils.py`): a test runs only when the detected arch
 supports what it needs, otherwise it is skipped with a reason. `-m "not slow"` drops the slow
