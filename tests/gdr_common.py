@@ -84,7 +84,7 @@ def chunk_gated_delta_rule_bwd_qla(
 def make_inputs(
     batch_size, num_tokens, num_k_heads, num_v_heads,
     varlen, cu_seqlens_list, use_h0, state_v_first, seed=42,
-    *, long_memory=False,
+    *, long_memory=False, strong_decay=False,
 ):
     torch.manual_seed(seed)
 
@@ -120,6 +120,9 @@ def make_inputs(
         # Weak decay and weak updates preserve history across many CP partitions.
         g.fill_(math.log1p(-2 ** -20))
         beta.fill_(2 ** -16)
+
+    if strong_decay:
+        g = -16 * torch.nn.functional.softplus(gate_input + dt_bias)
 
     # h0 / dht in reference layout [B, Hv, K, V]
     h0_ref = None

@@ -58,6 +58,15 @@ from flash_qla.ops.gated_delta_rule.chunk.blackwell import (
     gdn_verify_fwd, gdn_reconstruct_state,
 )
 
+from arch_utils import ARCH
+
+# The verify/reconstruct kernels are Blackwell-only; skip the whole module on
+# PPU M890P instead of failing at kernel launch.
+pytestmark = pytest.mark.skipif(
+    ARCH == "M890P",
+    reason="gdn_verify kernels are Blackwell-only (not available on PPU M890P)",
+)
+
 # Geometry shared by the correctness cases and the speed benchmark.
 GEOM = (16, 48, 128, 128)  # HQ, HV, DK, DV
 

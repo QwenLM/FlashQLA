@@ -546,6 +546,26 @@ def _calc_inter_cp_seqs_zigzag(
 AUTOCP_MODEL = is_calibrated(ARCH)
 
 
+def _search_intra_cp_m890p(num_chunks: list[int], H: int, cap: int) -> int:
+    # cost(m) = tail_waste + BETA*partitions; tail_waste = ceil(grid/P)*P/grid - 1
+    # is the partial-last-wave CU-time fraction, BETA penalizes partition warmup.
+    P = MULTI_PROCESSOR_COUNT
+    BETA = 0.01
+    best_m, best_cost = cap, None
+    m = 4
+    while m <= cap:
+        partitions = sum((c + m - 1) // m for c in num_chunks)
+        grid = partitions * H
+        waves = (grid + P - 1) // P
+        tail_waste = waves * P / grid - 1.0
+        cost = tail_waste + BETA * partitions
+        # tie -> larger m (fewer partitions, less warmup)
+        if best_cost is None or cost <= best_cost + 1e-12:
+            best_cost, best_m = cost, m
+        m *= 2
+    return best_m
+
+
 def _heuristic_intra_cp(num_chunks: list[int], H: int,
                         is_train: bool) -> tuple[bool, int]:
     # Latency model: T = a·L_cp + b·(B·H·Lc/P) / L_cp + c
@@ -559,13 +579,22 @@ def _heuristic_intra_cp(num_chunks: list[int], H: int,
     # Set min to 4 to ensure multi-stage pipelining in fused_gdr;
     max_local_chunks = max(max_local_chunks, 4)
 
+    if ARCH == "m890p" and is_train and len(num_chunks) == 1:
+        # Single-seq ppu training bwd: retune by wave/warmup cost model; other shapes keep the sqrt heuristic.
+        max_local_chunks = _search_intra_cp_m890p(num_chunks, H, max_local_chunks)
+
     # Disable CP when sequences are too short or B * H naturally saturates SM occupancy.
     # CP has fixed overhead (warmup + correct_initial_states) that only pays off
     # when the longest sequence has enough chunks to amortize the cost.
 
     Be = sum(num_chunks) / max(num_chunks)
 
-    if ARCH in ("sm90", "sm120", "sm121"):
+    if ARCH == "m890p":
+        # Calibrated on 8k_1seq bwd H-sweep: CP helps when Be*H under-fills the CUs
+        # (H<=24: 1.2-4.5x; H=32: 0.94x) and the sequence amortizes warmup.
+        use_cp = (is_train and Be * H <= (MULTI_PROCESSOR_COUNT * 2) // 3
+                  and max(num_chunks) >= 64)
+    elif ARCH in ("sm90", "sm120", "sm121"):
         use_cp = Be * H <= 40 or (Be * H <= 56 and max(num_chunks) >= 128)
     elif ARCH in ("sm100", "sm103"):
         if is_train:

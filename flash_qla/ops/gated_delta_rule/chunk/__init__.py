@@ -2,10 +2,11 @@
 # Licensed under The MIT License [see LICENSE for details]
 
 import torch
-import tilelang
 
-from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets
+from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compute_version as _compute_version, is_ppu
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
+
+compute_version = _compute_version()
 
 # `aggregate_card_state` is only needed by combined inter+intra CP. SM90/SM100/SM103
 # use a dedicated forward h/M aggregation kernel
@@ -14,26 +15,33 @@ from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+if is_ppu() and compute_version == "8.9":
+    # For ZW-M890 series
+    from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
+    from .ppu import fused_gdr_dh, aggregate_card_state
+    CHUNK_SIZE = 64
+    _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
+elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .hopper.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
-elif tilelang.contrib.nvcc.get_target_compute_version() in ["10.0", "10.3"]:
+elif compute_version in ["10.0", "10.3"]:
     from .blackwell import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .blackwell import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
-elif tilelang.contrib.nvcc.get_target_compute_version() in ["12.0", "12.1"]:
+elif compute_version in ["12.0", "12.1"]:
     from .blackwell_sm120 import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .blackwell_sm120 import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell_sm120.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 32
     _CP_SUPPORTS_SLOT_SCAN = False
 else:
-    raise ValueError(f"FlashQLA now support sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {tilelang.contrib.nvcc.get_target_compute_version()}")
+    raise ValueError(f"FlashQLA now support m890p, sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {compute_version}")
 from .cp import (
     build_cp_context, cp_preprocess_fwd, cp_preprocess_bwd, FlashQLACPContext,
     _create_cu_seqlens,
