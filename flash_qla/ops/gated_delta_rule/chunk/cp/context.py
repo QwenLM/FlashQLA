@@ -660,6 +660,14 @@ def _calc_intra_cp_seqs(
                for i in range(len(raw_cu_seqlens_list) - 1)]
     num_chunks = [tilelang.cdiv(x, chunk_size) for x in seqlens]
 
+    if any(c == 0 for c in num_chunks):
+        if force_intra_cp:
+            raise ValueError("intra CP does not support empty varlen documents")
+        # Empty documents have no chunks. The AutoCP cost model and partitioner
+        # assume every document contributes at least one chunk, so keep the
+        # regular (non-CP) path for this batch.
+        return FlashQLACPContext(is_intra=False, cu_seqlens=raw_cu_seqlens)
+
     if AUTOCP_MODEL:
         use_cp, max_local_chunks = autocp_decide(
             num_chunks=num_chunks, num_v_heads=num_v_heads,
