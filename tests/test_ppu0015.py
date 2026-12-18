@@ -45,6 +45,172 @@ def test_dispatch_m890p():
     assert tilelang_prepare_dh.target == _PPU_TARGET
 
 
+# T=1000 leaves a 40-row tail tile across block_DV 64/64/128; fp64 reference plus 20 bitwise repeats.
+@pytest.mark.parametrize(
+    "num_v_heads", [8, 16, 32], ids=["hv8", "hv16", "hv32"]
+)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+def test_fwd_partial_tile_layout(num_v_heads, dtype, state_v_first):
+    (
+        q,
+        k,
+        v,
+        g,
+        beta,
+        _,
+        h0_ref,
+        _,
+        h0_qla,
+        _,
+        cu_seqlens,
+        scale,
+    ) = make_inputs(
+        1,
+        1000,
+        4,
+        num_v_heads,
+        True,
+        [0, 1000],
+        True,
+        state_v_first,
+    )
+    q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+    _, o_ref, _, h_ref, s_ref = chunk_gated_delta_rule_fwd_ref(
+        q=q.double(),
+        k=k.double(),
+        v=v.double(),
+        g=g.double(),
+        beta=beta.double(),
+        scale=scale,
+        initial_state=h0_ref,
+        cu_seqlens=cu_seqlens,
+        chunk_size=CHUNK_SIZE,
+    )
+    kwargs = dict(
+        q=q,
+        k=k,
+        v=v,
+        g=g,
+        beta=beta,
+        scale=scale,
+        initial_state=h0_qla,
+        cu_seqlens=cu_seqlens,
+        output_final_state=True,
+        output_h=True,
+        auto_cp=False,
+        state_v_first=state_v_first,
+    )
+    _, _, o_qla, h_qla, s_qla, _ = chunk_gated_delta_rule_fwd_qla(**kwargs)
+    assert_relative(o_qla, o_ref, "o_qla (partial tile)")
+    assert_relative(
+        h_qla.transpose(-1, -2) if state_v_first else h_qla,
+        h_ref,
+        "h_qla (partial tile)",
+    )
+    assert_relative(
+        s_qla.transpose(-1, -2) if state_v_first else s_qla,
+        s_ref,
+        "s_qla (partial tile)",
+    )
+    expected = tuple(t.clone() for t in (o_qla, h_qla, s_qla))
+    torch.cuda.synchronize()
+    for _ in range(20):
+        _, _, o_repeat, h_repeat, s_repeat, _ = chunk_gated_delta_rule_fwd_qla(**kwargs)
+        torch.cuda.synchronize()
+        assert all(
+            torch.equal(first, repeat)
+            for first, repeat in zip(expected, (o_repeat, h_repeat, s_repeat))
+        )
+
+
+# Zero-length segment must pass h0 through (or zeros); branchless prefix views make it a zero-row view.
+@pytest.mark.parametrize("num_v_heads", [16, 32], ids=["hv16", "hv32"])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+@pytest.mark.parametrize("use_h0", [False, True], ids=["no_h0", "h0"])
+@pytest.mark.parametrize(
+    "empty_first", [False, True], ids=["empty_last", "empty_first"]
+)
+def test_fwd_empty_sequence(num_v_heads, dtype, state_v_first, use_h0, empty_first):
+    from flash_qla.ops.gated_delta_rule.chunk.ppu import fused_gdr_fwd
+
+    torch.manual_seed(42)
+    q = l2norm(torch.randn(1, 64, 4, HEAD_DIM_K, device=DEVICE, dtype=dtype))
+    k = l2norm(torch.randn_like(q))
+    v = torch.randn(1, 64, num_v_heads, HEAD_DIM_V, device=DEVICE, dtype=dtype)
+    a = torch.randn(1, 64, num_v_heads, CHUNK_SIZE, device=DEVICE, dtype=dtype) * 0.01
+    g = -torch.rand(1, 64, num_v_heads, device=DEVICE)
+    beta = torch.rand_like(g)
+    h0 = (
+        torch.randn(2, num_v_heads, HEAD_DIM_K, HEAD_DIM_V, device=DEVICE)
+        if use_h0
+        else None
+    )
+    cu_seqlens = torch.tensor(
+        [0, 0, 64] if empty_first else [0, 64, 64], device=DEVICE, dtype=torch.int32
+    )
+    o, _, final_state = fused_gdr_fwd(
+        q=q,
+        k=k,
+        v=v,
+        a=a,
+        g=g,
+        b=beta,
+        initial_state=h0,
+        cu_seqlens=cu_seqlens,
+        output_final_state=True,
+        state_v_first=state_v_first,
+    )
+    empty_index = 0 if empty_first else 1
+    expected = h0[empty_index] if use_h0 else torch.zeros_like(final_state[empty_index])
+    assert torch.equal(final_state[empty_index], expected)
+    assert torch.isfinite(o).all()
+    assert torch.isfinite(final_state).all()
+
+
+# Tail-gate publication race on 7-row and 63/127-row tails: 20 bitwise repeats; hv8 reaches block_DV=64.
+@pytest.mark.parametrize("num_v_heads", [8, 16, 32])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16], ids=["bf16", "fp16"])
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+@pytest.mark.parametrize("tail_length", [63, 127])
+def test_fwd_tail_gate_publication(num_v_heads, dtype, state_v_first, tail_length):
+    from flash_qla.ops.gated_delta_rule.chunk.ppu import fused_gdr_fwd
+
+    q, k, v, g, beta, _, h0_ref, _, h0, _, cu_seqlens, scale = make_inputs(
+        1, 7 + tail_length, 4, num_v_heads, True,
+        [0, 7, 7 + tail_length], True, state_v_first,
+    )
+    q, k, v = q.to(dtype), k.to(dtype), v.to(dtype)
+    g = torch.nn.functional.logsigmoid(torch.randn_like(g)) / 16
+    _, o_ref, _, h_ref, s_ref = chunk_gated_delta_rule_fwd_ref(
+        q=q.double(), k=k.double(), v=v.double(), g=g.double(), beta=beta.double(),
+        scale=scale, initial_state=h0_ref, cu_seqlens=cu_seqlens,
+        chunk_size=CHUNK_SIZE,
+    )
+    cumulative_g, a, o, h, final_state, _ = chunk_gated_delta_rule_fwd_qla(
+        q=q, k=k, v=v, g=g, beta=beta, scale=scale, initial_state=h0,
+        cu_seqlens=cu_seqlens, output_final_state=True, output_h=True,
+        auto_cp=False, state_v_first=state_v_first,
+    )
+    assert_relative(o, o_ref, "o (tail gate)")
+    assert_relative(h.transpose(-1, -2) if state_v_first else h, h_ref, "h (tail gate)")
+    canonical_state = final_state.transpose(-1, -2) if state_v_first else final_state
+    for sequence in range(2):
+        assert_relative(canonical_state[sequence], s_ref[sequence], "state (tail gate)")
+    expected = tuple(t.clone() for t in (o, h, final_state))
+    a, cumulative_g = a.clone(), cumulative_g.clone()
+    torch.cuda.synchronize()
+    for _ in range(20):
+        actual = fused_gdr_fwd(
+            q=q, k=k, v=v, a=a, g=cumulative_g, b=beta, scale=scale,
+            initial_state=h0, cu_seqlens=cu_seqlens,
+            output_final_state=True, output_h=True, state_v_first=state_v_first,
+        )
+        torch.cuda.synchronize()
+        assert all(torch.equal(first, repeat) for first, repeat in zip(expected, actual))
+
+
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
 def test_auto_cp_calibrated(varlen):
     """Auto CP follows the fitted M890P latency model: small-H long single-seq

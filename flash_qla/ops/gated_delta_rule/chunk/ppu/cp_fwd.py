@@ -639,6 +639,8 @@ def tilelang_correct_h0(
                 else:
                     T.clear(mrun_shared)
 
+            T.sync_threads()
+
         if state_v_first:
             T.copy(
                 h_fragment,
@@ -892,7 +894,7 @@ def correct_terminal_states(
         state_v_first=state_v_first,
         reverse=True,
         transpose_m=True,
-        enable_aiu=should_enable_aiu(tilelang_correct_h0, dht_buffer.device),
+        enable_aiu=should_enable_aiu(tilelang_correct_h0),
     )
     cp_dht = torch.empty(
         (cp_batch_size, num_heads, v_head_dim, k_head_dim)
@@ -967,7 +969,7 @@ def aggregate_card_state(
         store_intra_h0=False,
         store_inter_h=True,
         compute_m=compute_m,
-        enable_aiu=should_enable_aiu(tilelang_correct_h0, ht_buffer.device),
+        enable_aiu=should_enable_aiu(tilelang_correct_h0),
     )
     raw_state_shape = (
         (raw_batch_size, num_heads, v_head_dim, k_head_dim)

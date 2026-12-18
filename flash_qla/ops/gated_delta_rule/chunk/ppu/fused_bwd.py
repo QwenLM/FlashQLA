@@ -1071,7 +1071,7 @@ def fused_gdr_bwd(
         use_dht=use_dht,
         state_v_first=state_v_first,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
-        enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd, k.device),
+        enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd),
     )
     tilelang_fused_chunk_gdr_bwd_kernel(
         do,

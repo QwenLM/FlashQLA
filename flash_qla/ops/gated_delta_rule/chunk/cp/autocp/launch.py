@@ -76,6 +76,13 @@ def _hopper_fwd_pick(shape: LaunchShape) -> int:
 
 _HOPPER_FWD = Rule((32, 64, 128), _hopper_fwd_pick)
 
+# PPU dropped the 32-wide tier: its intrinsic emitter needs warp_col_tiles >= 16.
+_PPU_FWD = Rule(
+    (64, 128),
+    # ppu/fused_fwd.py:755-758
+    lambda shape: 128 if shape.grid >= int(FWD_TARGET_FRAC * shape.P) else 64,
+)
+
 
 @functools.lru_cache(maxsize=2)
 def _correction_selector(backend: str):
@@ -125,7 +132,7 @@ BLOCK_DV = {
     # ppu correction has no launch-time selector: block_DV=32 with bf16x3 baked
     # into the kernel, so it is a fixed int like sm120, not _CORRECTION_RULES.
     "ppu": {
-        "fused_fwd": _HOPPER_FWD,                    # ppu/fused_fwd.py:576-582, same 0.7*P rule
+        "fused_fwd": _PPU_FWD,
         "correct_h0": 32, "correct_dht": 32,         # ppu/cp_fwd.py:312
     },
 }
