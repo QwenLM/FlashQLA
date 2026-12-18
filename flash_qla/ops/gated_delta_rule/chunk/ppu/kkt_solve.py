@@ -7,9 +7,9 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from flash_qla.utils import prepare_chunk_indices
+from flash_qla.utils import compute_version, is_ppu, prepare_chunk_indices
 
-from .utils import is_zhenwu_m890p, should_enable_aiu
+from .utils import should_enable_aiu
 
 
 @tilelang.jit(
@@ -362,8 +362,8 @@ def kkt_solve(
         accum_dtype="float32",
         is_varlen=is_varlen,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
-        enable_aiu=should_enable_aiu(tilelang_kkt_solve, k.device),
-        native_m16n16k16=is_zhenwu_m890p(k.device),
+        enable_aiu=should_enable_aiu(tilelang_kkt_solve),
+        native_m16n16k16=is_ppu() and compute_version() == "8.9",
     )
     if is_varlen:
         tilelang_kkt_solve_kernel(k, b, cu_seqlens, chunk_indices, a)

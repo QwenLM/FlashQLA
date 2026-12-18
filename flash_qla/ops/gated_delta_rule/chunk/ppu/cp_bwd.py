@@ -220,7 +220,7 @@ def fused_gdr_dh(
         o_dtype=do.dtype, seqlen_dtype=cu_seqlens.dtype, use_dht=use_dht,
         store_dh0=output_dh0, store_dh=output_dh, is_varlen=is_varlen,
         is_cp=is_cp, state_v_first=state_v_first,
-        enable_aiu=should_enable_aiu(tilelang_prepare_dh, k.device),
+        enable_aiu=should_enable_aiu(tilelang_prepare_dh),
     )
     compiled(q, k, a, g, b, do, dht, cu_seqlens, chunk_offsets, num_warmup_chunks, dh, dh0)
     return dh if output_dh else None, dh0 if output_dh0 else None

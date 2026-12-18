@@ -578,7 +578,7 @@ def fused_gdr_h(
         is_cp=is_cp,
         state_v_first=state_v_first,
         # 890P native backend enables AIU by default; gate only the measured fallback configs.
-        enable_aiu=should_enable_aiu(tilelang_prepare_h, k.device),
+        enable_aiu=should_enable_aiu(tilelang_prepare_h),
     )
     tilelang_prepare_h_kernel(
         k,
