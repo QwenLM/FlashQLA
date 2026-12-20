@@ -4,6 +4,8 @@
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.layout import make_ppu_swizzled_layout
+from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntrinEmitter
 
 from flash_qla.utils import prepare_chunk_offsets
 
@@ -38,6 +40,9 @@ def tilelang_prepare_h(
     state_v_first,
     enable_aiu=False,
 ):
+    assert enable_aiu, "PPU prepare_h intrinsic path requires AIU copy (arch >= ppu0015)"
+    assert qkva_dtype in (torch.float16, torch.bfloat16), "intrinsic path requires fp16/bf16"
+
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
@@ -77,6 +82,70 @@ def tilelang_prepare_h(
     )
     m_shape = (batch_size, H, DK, DK)
 
+    dtype = "float16" if qkva_dtype == torch.float16 else "bfloat16"
+    emitter_params = dict(
+        a_dtype=dtype,
+        b_dtype=dtype,
+        accum_dtype="float32",
+        block_row_warps=4,
+        block_col_warps=4,
+    )
+    # X = A^T @ K -> (block_S, DK), reduction over block_S.
+    emitter_x = PPUTensorCoreIntrinEmitter(
+        a_transposed=True,
+        b_transposed=False,
+        warp_row_tiles=block_S // 4,
+        warp_col_tiles=DK // 4,
+        chunk=block_S,
+        **emitter_params,
+    )
+    # U = K @ S -> (block_S, DV), reduction over DK.
+    emitter_u = PPUTensorCoreIntrinEmitter(
+        a_transposed=False,
+        b_transposed=state_v_first,
+        warp_row_tiles=block_S // 4,
+        warp_col_tiles=DV // 4,
+        chunk=DK,
+        **emitter_params,
+    )
+    # S += X^T @ Y -> (DK, DV), reduction over block_S.
+    emitter_s = PPUTensorCoreIntrinEmitter(
+        a_transposed=True,
+        b_transposed=False,
+        warp_row_tiles=DK // 4,
+        warp_col_tiles=DV // 4,
+        chunk=block_S,
+        **emitter_params,
+    )
+    # S += Y^T @ X -> (DV, DK), reduction over block_S.
+    emitter_sv = PPUTensorCoreIntrinEmitter(
+        a_transposed=True,
+        b_transposed=False,
+        warp_row_tiles=DV // 4,
+        warp_col_tiles=DK // 4,
+        chunk=block_S,
+        **emitter_params,
+    )
+    emitter_state = emitter_sv if state_v_first else emitter_s
+    # Z = K @ M -> (block_S, DK//2), reduction over DK.
+    emitter_z = PPUTensorCoreIntrinEmitter(
+        a_transposed=False,
+        b_transposed=False,
+        warp_row_tiles=block_S // 4,
+        warp_col_tiles=(DK // 2) // 4,
+        chunk=DK,
+        **emitter_params,
+    )
+    # M += X^T @ Z -> (DK, DK//2), reduction over block_S.
+    emitter_m = PPUTensorCoreIntrinEmitter(
+        a_transposed=True,
+        b_transposed=False,
+        warp_row_tiles=DK // 4,
+        warp_col_tiles=(DK // 2) // 4,
+        chunk=block_S,
+        **emitter_params,
+    )
+
     @T.prim_func
     def tilelang_prepare_h_kernel(
         k: T.Tensor(k_shape, dtype=qkva_dtype),
@@ -99,14 +168,24 @@ def tilelang_prepare_h(
             batch_idx = T.alloc_var("int32")
             seq_start_idx = T.alloc_var("int32")
             seq_end_idx = T.alloc_var("int32")
-            _seq_split_idx = T.alloc_var("int32")
             chunk_start_idx = T.alloc_var("int32")
-            _chunk_split_idx = T.alloc_var("int32")
 
             batch_idx = 0 if is_varlen else bb
             seq_start_idx = cu_seqlens[bb] if is_varlen else 0
             seq_end_idx = cu_seqlens[bb + 1] if is_varlen else num_tokens
             chunk_start_idx = chunk_offsets[bb] if is_varlen else 0
+
+            batch_token_base = T.alloc_var("int32")
+            seq_end_row = T.alloc_var("int32")
+            copy_left_row = T.alloc_var("int32")
+            batch_token_base = batch_idx * num_tokens
+            seq_end_row = batch_token_base + seq_end_idx
+            # Prefix bounds make AIU pad at the sequence end, not the tensor end.
+            k_view = T.Tensor((seq_end_row, Hg * DK), dtype, data=k.data)
+            v_view = T.Tensor((seq_end_row, H * DV), dtype, data=v.data)
+            a_view = T.Tensor((seq_end_row, H * block_S), dtype, data=a.data)
+            g_view = T.Tensor((seq_end_row, H), g_dtype, data=g.data)
+            b_view = T.Tensor((seq_end_row, H), b_dtype, data=b.data)
 
             num_iters = T.alloc_var("int32")
             num_iters = (
@@ -123,19 +202,14 @@ def tilelang_prepare_h(
                 if seq_end_idx - num_iters * block_S > seq_start_idx:
                     seq_start_idx = seq_end_idx - num_iters * block_S
 
-            k_shared = T.alloc_shared((block_S, DK), dtype=qkva_dtype)
-            v_shared = T.alloc_shared((block_S, DV), dtype=qkva_dtype)
-            if enable_aiu:
-                # Swizzle V so its load hits AIU like K/A (bit-exact, paired A/B verified).
-                T.annotate_layout({
-                    v_shared: tilelang.layout.make_swizzled_layout(v_shared),
-                })
-            a_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
+            k_shared = T.alloc_shared((2 * block_S, DK), dtype=qkva_dtype)
+            v_shared = T.alloc_shared((2 * block_S, DV), dtype=qkva_dtype)
+            a_shared = T.alloc_shared((2 * block_S, block_S), dtype=qkva_dtype)
             g_shared = T.alloc_shared(
-                (block_S), dtype=accum_dtype, scope="shared"
+                (2 * block_S), dtype=accum_dtype, scope="shared"
             )
             b_shared = T.alloc_shared(
-                (block_S), dtype=accum_dtype, scope="shared"
+                (2 * block_S), dtype=accum_dtype, scope="shared"
             )
             h_shared = T.alloc_shared(
                 (DV, DK) if state_v_first else (DK, DV),
@@ -167,9 +241,58 @@ def tilelang_prepare_h(
             g_prod_X = T.alloc_fragment((1), dtype=accum_dtype)
             g_prod_Y = T.alloc_fragment((1), dtype=accum_dtype)
 
+            x_lhs_regs = T.alloc_local(
+                (emitter_x.warp_rows * emitter_x.local_size_a,), qkva_dtype
+            )
+            x_rhs_regs = T.alloc_local(
+                (emitter_x.warp_cols * emitter_x.local_size_b,), qkva_dtype
+            )
+            u_lhs_regs = T.alloc_local(
+                (emitter_u.warp_rows * emitter_u.local_size_a,), qkva_dtype
+            )
+            u_rhs_regs = T.alloc_local(
+                (emitter_u.warp_cols * emitter_u.local_size_b,), qkva_dtype
+            )
+            s_lhs_regs = T.alloc_local(
+                (emitter_state.warp_rows * emitter_state.local_size_a,), qkva_dtype
+            )
+            s_rhs_regs = T.alloc_local(
+                (emitter_state.warp_cols * emitter_state.local_size_b,), qkva_dtype
+            )
+            z_lhs_regs = T.alloc_local(
+                (emitter_z.warp_rows * emitter_z.local_size_a,), qkva_dtype
+            )
+            z_rhs_regs = T.alloc_local(
+                (emitter_z.warp_cols * emitter_z.local_size_b,), qkva_dtype
+            )
+            m_lhs_regs = T.alloc_local(
+                (emitter_m.warp_rows * emitter_m.local_size_a,), qkva_dtype
+            )
+            m_rhs_regs = T.alloc_local(
+                (emitter_m.warp_cols * emitter_m.local_size_b,), qkva_dtype
+            )
+
+            T.annotate_layout({
+                k_shared: make_ppu_swizzled_layout(k_shared, k_major=True),
+                v_shared: make_ppu_swizzled_layout(v_shared, k_major=False),
+                a_shared: make_ppu_swizzled_layout(a_shared, k_major=True),
+                h_shared: make_ppu_swizzled_layout(h_shared, k_major=state_v_first),
+                x_shared: make_ppu_swizzled_layout(x_shared, k_major=True),
+                y_shared: make_ppu_swizzled_layout(y_shared, k_major=False),
+                m_shared_L: make_ppu_swizzled_layout(m_shared_L, k_major=False),
+                m_shared_R: make_ppu_swizzled_layout(m_shared_R, k_major=False),
+                z_shared_L: make_ppu_swizzled_layout(z_shared_L, k_major=False),
+                z_shared_R: make_ppu_swizzled_layout(z_shared_R, k_major=False),
+                x_fragment: emitter_x.make_mma_store_layout(x_fragment),
+                y_fragment: emitter_u.make_mma_store_layout(y_fragment),
+                h_fragment: emitter_state.make_mma_store_layout(h_fragment),
+                z_fragment_L: emitter_z.make_mma_store_layout(z_fragment_L),
+                z_fragment_R: emitter_z.make_mma_store_layout(z_fragment_R),
+                m_fragment_L: emitter_m.make_mma_store_layout(m_fragment_L),
+                m_fragment_R: emitter_m.make_mma_store_layout(m_fragment_R),
+            })
 
             T.use_swizzle(10)
-
 
             # Initialize S
             if use_initial_state:
@@ -195,119 +318,144 @@ def tilelang_prepare_h(
                         m_fragment_L[j_k, j_v] = 0
                 g_prod_Y[0] = 0
 
+            if num_iters > 0:
+                left0 = seq_start_idx
+                copy_left_row = batch_token_base + left0
+                T.copy(
+                    k_view[
+                        copy_left_row : copy_left_row + block_S,
+                        bhg * DK : (bhg + 1) * DK,
+                    ],
+                    k_shared[0:block_S, :],
+                    prefer_instruction="aiu",
+                    annotations={"no_implicit_async_commit_wait": 1},
+                )
+                T.copy(
+                    v_view[
+                        copy_left_row : copy_left_row + block_S,
+                        bh * DV : (bh + 1) * DV,
+                    ],
+                    v_shared[0:block_S, :],
+                    prefer_instruction="aiu",
+                    annotations={"no_implicit_async_commit_wait": 1},
+                )
+                T.copy(
+                    a_view[
+                        copy_left_row : copy_left_row + block_S,
+                        bh * block_S : (bh + 1) * block_S,
+                    ],
+                    a_shared[0:block_S, :],
+                    prefer_instruction="aiu",
+                    annotations={"no_implicit_async_commit_wait": 1},
+                )
+                T.copy(
+                    g_view[
+                        copy_left_row : copy_left_row + block_S,
+                        bh : bh + 1,
+                    ],
+                    g_shared[0:block_S],
+                    annotations={"no_implicit_async_commit_wait": 1},
+                )
+                T.copy(
+                    b_view[
+                        copy_left_row : copy_left_row + block_S,
+                        bh : bh + 1,
+                    ],
+                    b_shared[0:block_S],
+                    annotations={"no_implicit_async_commit_wait": 1},
+                )
+
+                T.ptx_commit_group()
+
             # Main Loop
             for i_s in T.serial(num_iters):
                 left = seq_start_idx + i_s * block_S
-                right = left + block_S
-
-                # [PRODUCER] Load K
-                if right <= seq_end_idx:
-                    T.copy(
-                        k[batch_idx, left:right, bhg, 0:DK],
-                        k_shared[:, :],
-                        annotations={"no_implicit_async_commit_wait": 1},
-                    )
-                else:
-                    for j_s, j_k in T.Parallel(block_S, DK):
-                        if left + j_s < seq_end_idx:
-                            k_shared[j_s, j_k] = k[batch_idx, left + j_s, bhg, j_k]
-                        else:
-                            k_shared[j_s, j_k] = 0
-
-                # [PRODUCER] Load V
-                if right <= seq_end_idx:
-                    T.copy(
-                        v[batch_idx, left:right, bh, 0:DV],
-                        v_shared[:, :],
-                        annotations={"no_implicit_async_commit_wait": 1},
-                    )
-                else:
-                    for j_s, j_v in T.Parallel(block_S, DV):
-                        if left + j_s < seq_end_idx:
-                            v_shared[j_s, j_v] = v[batch_idx, left + j_s, bh, j_v]
-                        else:
-                            v_shared[j_s, j_v] = 0
-
-                # [PRODUCER] Load A
-                if right <= seq_end_idx:
-                    T.copy(
-                        a[batch_idx, left:right, bh, 0:block_S],
-                        a_shared[:, :],
-                        annotations={"no_implicit_async_commit_wait": 1},
-                    )
-                else:
-                    for j_s, j_t in T.Parallel(block_S, block_S):
-                        if left + j_s < seq_end_idx:
-                            a_shared[j_s, j_t] = a[batch_idx, left + j_s, bh, j_t]
-                        else:
-                            a_shared[j_s, j_t] = 0
-
-                # [PRODUCER] Load gamma
-                if right <= seq_end_idx:
-                    for j_s in T.Parallel(block_S):
-                        g_shared[j_s] = g[
-                            batch_idx, left + j_s, bh
-                        ]
-                else:
-                    for j_s in T.Parallel(block_S):
-                        if left + j_s < seq_end_idx:
-                            g_shared[j_s] = g[
-                                batch_idx, left + j_s, bh
-                            ]
-                        else:
-                            g_shared[j_s] = g[
-                                batch_idx, seq_end_idx - 1, bh
-                            ]
-
-                # [PRODUCER] Load beta
-                if right <= seq_end_idx:
-                    for j_s in T.Parallel(block_S):
-                        b_shared[j_s] = b[
-                            batch_idx, left + j_s, bh
-                        ]
-                else:
-                    for j_s in T.Parallel(block_S):
-                        if left + j_s < seq_end_idx:
-                            b_shared[j_s] = b[
-                                batch_idx, left + j_s, bh
-                            ]
-                        else:
-                            b_shared[j_s] = 0
-
-                T.ptx_commit_group()
+                par = i_s % 2
+                nxt = 1 - par
+                roff = par * block_S
+                noff = nxt * block_S
 
                 # [CONSUMER_S] S4[S] S
                 T.copy(h_fragment, h_shared)
 
-                # [CONSUMER_Y] Precompute g_last/g
-                # Read g_last from global so this block needs no cross-warp barrier.
+                T.ptx_wait_group(0)
+
+                # [CONSUMER_Y] Precompute g_last/g. g_shared is async now, so
+                # this must follow the wait; the thread that restores an invalid
+                # tail row is the same thread that consumes it here.
                 g_last_local_Y[0] = g[batch_idx, T.min(left + block_S - 1, seq_end_idx - 1), bh]
                 for j_s in T.Parallel(block_S):
+                    if left + j_s >= seq_end_idx:
+                        g_shared[roff + j_s] = g[batch_idx, seq_end_idx - 1, bh]
                     g_rev_exp_shared[j_s] = T.exp2(
-                        (g_last_local_Y[0] - g_shared[j_s])
+                        (g_last_local_Y[0] - g_shared[roff + j_s])
                         * 1.442695
                     )
                 g_last_local_Y[0] = T.exp2(g_last_local_Y[0] * 1.442695)
 
-                T.ptx_wait_group(0)
                 T.sync_threads()
+                if i_s + 1 < num_iters:
+                    left_n = seq_start_idx + (i_s + 1) * block_S
+                    copy_left_row = batch_token_base + left_n
+                    T.copy(
+                        k_view[
+                            copy_left_row : copy_left_row + block_S,
+                            bhg * DK : (bhg + 1) * DK,
+                        ],
+                        k_shared[noff:noff + block_S, :],
+                        prefer_instruction="aiu",
+                        annotations={"no_implicit_async_commit_wait": 1},
+                    )
+                    T.copy(
+                        v_view[
+                            copy_left_row : copy_left_row + block_S,
+                            bh * DV : (bh + 1) * DV,
+                        ],
+                        v_shared[noff:noff + block_S, :],
+                        prefer_instruction="aiu",
+                        annotations={"no_implicit_async_commit_wait": 1},
+                    )
+                    T.copy(
+                        a_view[
+                            copy_left_row : copy_left_row + block_S,
+                            bh * block_S : (bh + 1) * block_S,
+                        ],
+                        a_shared[noff:noff + block_S, :],
+                        prefer_instruction="aiu",
+                        annotations={"no_implicit_async_commit_wait": 1},
+                    )
+                    T.copy(
+                        g_view[
+                            copy_left_row : copy_left_row + block_S,
+                            bh : bh + 1,
+                        ],
+                        g_shared[noff:noff + block_S],
+                        annotations={"no_implicit_async_commit_wait": 1},
+                    )
+                    T.copy(
+                        b_view[
+                            copy_left_row : copy_left_row + block_S,
+                            bh : bh + 1,
+                        ],
+                        b_shared[noff:noff + block_S],
+                        annotations={"no_implicit_async_commit_wait": 1},
+                    )
+
+                    T.ptx_commit_group()
 
                 # [CONSUMER_X] X = A^T @ K
-                T.gemm(
-                    a_shared[:, :],
-                    k_shared[:, :],
-                    x_fragment,
-                    transpose_A=True,
-                    clear_accum=True,
-                )
+                T.clear(x_fragment)
+                for ki in T.serial(block_S // 16):
+                    emitter_x.ldmatrix_a(x_lhs_regs, a_shared[roff : roff + block_S, :], ki)
+                    emitter_x.ldmatrix_b(x_rhs_regs, k_shared[roff : roff + block_S, :], ki)
+                    emitter_x.mma(x_lhs_regs, x_rhs_regs, x_fragment, ki)
                 # [CONSUMER_X] X = - b * X
                 for j_s, j_k in T.Parallel(block_S, DK):
-                    x_fragment[j_s, j_k] *= -b_shared[j_s]
+                    x_fragment[j_s, j_k] *= -b_shared[roff + j_s]
                 # [CONSUMER_X] S2[X] X
                 T.copy(x_fragment, x_shared)
 
                 # [CONSUMER_S] S = g_last * S
-                # Reuse the g_last already exponentiated above; identical value.
                 g_last_local_S[0] = g_last_local_Y[0]
                 if state_v_first:
                     for j_v, j_k in T.Parallel(DV, DK):
@@ -316,30 +464,18 @@ def tilelang_prepare_h(
                     for j_k, j_v in T.Parallel(DK, DV):
                         h_fragment[j_k, j_v] *= g_last_local_S[0]
 
-                T.sync_threads()
-
                 # [CONSUMER_Y] U = K @ S
-                if state_v_first:
-                    T.gemm(
-                        k_shared[:, :],
-                        h_shared,
-                        y_fragment,
-                        transpose_B=True,
-                        clear_accum=True,
-                    )
-                else:
-                    T.gemm(
-                        k_shared[:, :],
-                        h_shared,
-                        y_fragment,
-                        clear_accum=True,
-                    )
+                T.clear(y_fragment)
+                for ki in T.serial(DK // 16):
+                    emitter_u.ldmatrix_a(u_lhs_regs, k_shared[roff : roff + block_S, :], ki)
+                    emitter_u.ldmatrix_b(u_rhs_regs, h_shared, ki)
+                    emitter_u.mma(u_lhs_regs, u_rhs_regs, y_fragment, ki)
                 # [CONSUMER_Y] Y = g_last * U - g_last/g * V
                 for j_s, j_v in T.Parallel(block_S, DV):
                     y_fragment[j_s, j_v] *= g_last_local_Y[0]
                 for j_s, j_v in T.Parallel(block_S, DV):
                     y_fragment[j_s, j_v] -= (
-                        v_shared[j_s, j_v] * g_rev_exp_shared[j_s]
+                        v_shared[roff + j_s, j_v] * g_rev_exp_shared[j_s]
                     )
                 # [CONSUMER_Y] S2[Y] Y
                 T.copy(y_fragment, y_shared)
@@ -348,79 +484,63 @@ def tilelang_prepare_h(
 
                 # [CONSUMER_S] S += X^T @ Y
                 if state_v_first:
-                    T.gemm(
-                        y_shared,
-                        x_shared,
-                        h_fragment,
-                        transpose_A=True,
-                        clear_accum=False,
-                    )
+                    for ki in T.serial(block_S // 16):
+                        emitter_sv.ldmatrix_a(s_lhs_regs, y_shared, ki)
+                        emitter_sv.ldmatrix_b(s_rhs_regs, x_shared, ki)
+                        emitter_sv.mma(s_lhs_regs, s_rhs_regs, h_fragment, ki)
                 else:
-                    T.gemm(
-                        x_shared,
-                        y_shared,
-                        h_fragment,
-                        transpose_A=True,
-                        clear_accum=False,
-                    )
+                    for ki in T.serial(block_S // 16):
+                        emitter_s.ldmatrix_a(s_lhs_regs, x_shared, ki)
+                        emitter_s.ldmatrix_b(s_rhs_regs, y_shared, ki)
+                        emitter_s.mma(s_lhs_regs, s_rhs_regs, h_fragment, ki)
 
                 T.sync_threads()
 
                 # [CONSUMER_X] mt computation
                 if calc_mt:
-                    g_prod_X[0] += g_shared[block_S - 1]
+                    g_prod_X[0] += g_shared[roff + block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_R, m_shared_R)
                     T.sync_threads()
 
                     # Z = K @ M
-                    T.gemm(
-                        k_shared[:, :],
-                        m_shared_R,
-                        z_fragment_R,
-                        clear_accum=True,
-                    )
+                    T.clear(z_fragment_R)
+                    for ki in T.serial(DK // 16):
+                        emitter_z.ldmatrix_a(z_lhs_regs, k_shared[roff : roff + block_S, :], ki)
+                        emitter_z.ldmatrix_b(z_rhs_regs, m_shared_R, ki)
+                        emitter_z.mma(z_lhs_regs, z_rhs_regs, z_fragment_R, ki)
                     # S4[Z] Z
                     T.copy(z_fragment_R, z_shared_R)
                     T.sync_threads()
 
                     # M += X^T @ Z
-                    T.gemm(
-                        x_shared,
-                        z_shared_R,
-                        m_fragment_R,
-                        transpose_A=True,
-                        clear_accum=False,
-                    )
+                    for ki in T.serial(block_S // 16):
+                        emitter_m.ldmatrix_a(m_lhs_regs, x_shared, ki)
+                        emitter_m.ldmatrix_b(m_rhs_regs, z_shared_R, ki)
+                        emitter_m.mma(m_lhs_regs, m_rhs_regs, m_fragment_R, ki)
 
                 # [CONSUMER_Y] mt computation
                 if calc_mt:
-                    g_prod_Y[0] += g_shared[block_S - 1]
+                    g_prod_Y[0] += g_shared[roff + block_S - 1]
                     # S4[M] M
                     T.copy(m_fragment_L, m_shared_L)
                     T.sync_threads()
 
                     # Z = K @ M
-                    T.gemm(
-                        k_shared[:, :],
-                        m_shared_L,
-                        z_fragment_L,
-                        clear_accum=True,
-                    )
+                    T.clear(z_fragment_L)
+                    for ki in T.serial(DK // 16):
+                        emitter_z.ldmatrix_a(z_lhs_regs, k_shared[roff : roff + block_S, :], ki)
+                        emitter_z.ldmatrix_b(z_rhs_regs, m_shared_L, ki)
+                        emitter_z.mma(z_lhs_regs, z_rhs_regs, z_fragment_L, ki)
                     # S4[Z] Z
                     T.copy(z_fragment_L, z_shared_L)
                     T.sync_threads()
 
                     # M += X^T @ Z
-                    T.gemm(
-                        x_shared,
-                        z_shared_L,
-                        m_fragment_L,
-                        transpose_A=True,
-                        clear_accum=False,
-                    )
-
-                T.sync_threads()
+                    for ki in T.serial(block_S // 16):
+                        emitter_m.ldmatrix_a(m_lhs_regs, x_shared, ki)
+                        emitter_m.ldmatrix_b(m_rhs_regs, z_shared_L, ki)
+                        emitter_m.mma(m_lhs_regs, m_rhs_regs, m_fragment_L, ki)
 
                 # [PRODUCER] Store S
                 if store_h:
@@ -472,11 +592,9 @@ def tilelang_prepare_h(
                 T.clear(m_fragment_L)
                 T.copy(m_fragment_L, mt[bb, bh, 0:DK, : DK // 2])
 
-    if enable_aiu:
-        return tilelang_prepare_h_kernel.with_attr(
-            "tilelang_pass_configs", {"tl.disable_aiu_lower": False}
-        )
-    return tilelang_prepare_h_kernel
+    return tilelang_prepare_h_kernel.with_attr(
+        "tilelang_pass_configs", {"tl.disable_aiu_lower": False}
+    )
 
 
 def fused_gdr_h(
@@ -498,9 +616,7 @@ def fused_gdr_h(
     assert K == V == 128
     if chunk_size == 0:
         chunk_size = a.shape[-1]
-    assert chunk_size in (32, 64), (
-        f"chunk_size must be 32 or 64, got {chunk_size}"
-    )
+    assert chunk_size == 64
     output_final_state = output_final_state or False
     output_h = output_h or False
 
@@ -544,7 +660,6 @@ def fused_gdr_h(
         dtype=k.dtype,
         device=k.device,
     )
-    # Keep ht/mt in fp32 to preserve long-memory CP correction precision.
     ht_dtype = torch.float32
     final_state = torch.empty(
         (real_batch_size, H, V, K)
@@ -577,7 +692,6 @@ def fused_gdr_h(
         is_varlen=is_varlen,
         is_cp=is_cp,
         state_v_first=state_v_first,
-        # 890P native backend enables AIU by default; gate only the measured fallback configs.
         enable_aiu=should_enable_aiu(tilelang_prepare_h),
     )
     tilelang_prepare_h_kernel(
