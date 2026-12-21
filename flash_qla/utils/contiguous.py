@@ -16,8 +16,13 @@ def input_guard(
 
     @functools.wraps(fn)
     def wrapper(*args, **kwargs):
-        contiguous_args = (i if not isinstance(i, torch.Tensor) else i.contiguous() for i in args)
-        contiguous_kwargs = {k: (v if not isinstance(v, torch.Tensor) else v.contiguous()) for k, v in kwargs.items()}
+        contiguous_args = (
+            i if not isinstance(i, torch.Tensor) else i.contiguous() for i in args
+        )
+        contiguous_kwargs = {
+            k: (v if not isinstance(v, torch.Tensor) else v.contiguous())
+            for k, v in kwargs.items()
+        }
 
         tensor = None
         for arg in args:
@@ -30,10 +35,12 @@ def input_guard(
                     tensor = value
                     break
 
-        if tensor is not None:
-            ctx = torch.cuda.device(tensor.device.index)
-        else:
-            ctx = contextlib.nullcontext()
+        device = tensor.device.index if tensor is not None and tensor.is_cuda else None
+        ctx = (
+            torch.cuda.device(device)
+            if device is not None
+            else contextlib.nullcontext()
+        )
 
         with ctx:
             return fn(*contiguous_args, **contiguous_kwargs)
