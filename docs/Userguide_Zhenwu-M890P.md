@@ -17,6 +17,9 @@ to support FlashQLA on Zhenwu M890P
 
 Besides same algorithm built on FlashQLA's fused-kernel design and auto-CP framework, we optimzie kernels based on features of Zhenwu M890P
 
+- **Intrinsic MMA and single-loop pipelining** — hand-written ldmatrix/MMA replaces the
+  generic GEMM path in `fused_fwd` and `prepare_h`, with the next chunk prefetched inside
+  the same loop. `prepare_h` serves both the CP prepare step and the backward `h` recompute.
 - **Async prefetch (AIU/cp.async)** — per-buffer loads overlap compute, removing per-chunk
   load stalls.
 - **Backward dataflow restructuring** — GEMM reordering, buffer reuse, fused single-pass
@@ -66,9 +69,9 @@ pip install -v .
 - **Setup**: bf16, chunk 64, swa 0.75; CUDA-graph `do_bench`, 10 warmup / 100 repeats,
   mean latency. FlashQLA (auto CP) vs FLA-for-sail 0.5.2+v0.1.0 (non-CP). Bars show the
   geometric mean per config.
-- **Result**: per-config geomean latency vs FLA-for-sail spans −3%…+20% across the 9
-  forward configs and −2%…+50% across the 4 backward configs (negative = slower);
-  144 of 203 points are faster than FLA-for-sail.
+- **Result**: per-config geomean latency vs FLA-for-sail spans +26.3%…+40.9% across the 9
+  forward configs and −4.0%…+33.6% across the 4 backward configs (negative = slower);
+  192 of 203 points are faster than FLA-for-sail.
 - **Source**: [benchmark_results_M890P.txt](../benchmark/benchmark_results_M890P.txt)
   (203 points). FlashInfer is N/A (its PPU build does not support GDN prefill).
 
@@ -81,7 +84,7 @@ Reproduce (cold caches; auto CP is on by default — `--no-cp` disables it, and
 
 ```bash
 python benchmark/bench_gated_delta_rule.py > benchmark/benchmark_results_M890P.txt
-python -m pytest tests/test_m890p_ppu.py -m "not slow" -q      # correctness
+python -m pytest tests/test_ppu0015.py -m "not slow" -q        # correctness
 ```
 
 > Note: results are measured with cold caches. After any kernel code change, clear the
@@ -127,7 +130,7 @@ All numbers in 3.1 and 3.2 were measured on the following stack:
 |---|---|
 | PPU | T-Head Zhenwu M890P (`ZW-M890P`), compute capability 8.9, 144 GiB per card |
 | Cards | 1 idle card for 3.1; 8 idle cards on one node for 3.2 |
-| Driver / runtime | PPU-SMI 1.31, driver 2.2.1-rc0f8b, HGGC 13.3 |
+| Driver / runtime | PPU-SMI 1.31, driver 2.4.0-d9191b, HGGC 13.3 |
 | Base image (third-party) | `pkg.flytiger-eco.com/docker_release/pytorch:sdk2.2.0-2.10.0-ubuntu24.04-cuda13.0-py312-20261001` |
 | Python | 3.12.3 |
 | torch | 2.10.0+v0.2.0.ppu2.2.0 (PPU build, shipped with the image) |
@@ -150,7 +153,7 @@ build does not yet support GDN prefill, so its baseline column remains N/A.
   not another GPU kernel.
 - Pass condition: relative L2 error `‖out − ref‖₂ / ‖ref‖₂ ≤ 0.02` (`RTOL` in
   `tests/gdr_common.py`). Padded columns must be NaN-free and are excluded from the norm.
-- Data: bf16 by default, fp16 in `test_m890p_ppu.py`; head dim 128 for K and V, chunk 64.
+- Data: bf16 by default, fp16 in `test_ppu0015.py`; head dim 128 for K and V, chunk 64.
 
 **Per-file scope**
 
@@ -160,7 +163,7 @@ build does not yet support GDN prefill, so its baseline column remains N/A.
 | `test_cp_context.py` | intra / inter / inter+intra partition layouts against reference contexts |
 | `test_cp_kernels.py` | CP kernels one by one: warmup (incl. bidirectional), initial/terminal state correction, card-state aggregation |
 | `test_cp_e2e.py` | end-to-end multi-card CP at world sizes 2/3/4, inter and inter+intra, one process per card (NCCL) |
-| `test_m890p_ppu.py` | PPU dispatch, calibrated auto-CP, fp16 autograd, varlen `dg` and padding, forced-CP gradients |
+| `test_ppu0015.py` | PPU dispatch, calibrated auto-CP, fp16 autograd, varlen `dg` and padding, forced-CP gradients; forward partial-tail layout, empty segments and tail-gate publication |
 | `test_gdn_verify.py` | single-chunk verify / reconstruct kernels against a vectorized recurrent reference — Blackwell-only, so the whole module skips on M890P |
 
 **Run**
@@ -170,7 +173,7 @@ pytest tests/ -m "not slow" -q    # single card
 pytest tests/test_cp_e2e.py -q    # needs >= 2 visible cards, spawns one process per card
 ```
 
-**Result**: the full suite passes on M890P — single card: 982 passed, 379 skipped,
+**Result**: the full suite passes on M890P — single card: 1050 passed, 379 skipped,
 0 failed (skips are capability-gated cases for other archs, including the Blackwell-only
 GDN verify/reconstruct module); multi-card: all 64 CP e2e cases pass (ws 2/3/4, inter and
 inter+intra).
@@ -192,4 +195,5 @@ cases (multi-card e2e, long-memory and determinism stress, warmup smoke); omit i
   dims, chunk sizes or dtypes are untested.
 - **Tooling**: on PPU the compute version comes from TileLang-for-sail's hgcc interface
   (`tilelang.contrib.hgcc`, `ppu_15` → M890P)
-- **AIU**: active only under the native `auto` target; forced targets disable it.
+- **AIU**: requires a PPU target of arch >= ppu0015. `fused_fwd` and `prepare_h` assert it
+  and raise otherwise.
