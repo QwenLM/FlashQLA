@@ -31,6 +31,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gdr_common import (
     RTOL,  # noqa: F401
     REF_DTYPE,
+    DATA_DTYPES,
+    DATA_DTYPE_IDS,
     CHUNK_SIZE,
     make_inputs,
     assert_relative,
@@ -117,13 +119,13 @@ def _reference(q, k, v, g, beta, cu_g, scale):
     return dict(o=o_r, dq=dq, dk=dk, dv=dv, db=db, dg=dg)
 
 
-def _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group):
+def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group):
     cu_list, _, Hk, Hv, g_scale = cfg
     T = cu_list[-1]
 
     (q, k, v, g, beta, _do, _h0r, _dhtr, _h0q, _dhtq, cu_g, scale) = make_inputs(
         1, T, Hk, Hv, varlen=True, cu_seqlens_list=cu_list,
-        use_h0=False, state_v_first=state_v_first,
+        use_h0=False, state_v_first=state_v_first, dtype=dtype,
     )
     g = g * g_scale
     ref = _reference(q, k, v, g, beta, cu_g, scale)
@@ -153,10 +155,10 @@ def _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group):
         assert_relative(leaves[lname].grad, ref[gname][:, idx], f"{tag} {gname}")
 
 
-def _cp_worker(rank, world_size, enable_intra, cfg, state_v_first, port):
+def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port):
     try:
         group = _init_distributed(rank, world_size, port)
-        _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group)
+        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group)
     finally:
         _cleanup_distributed()
 
@@ -167,16 +169,17 @@ def _cp_worker(rank, world_size, enable_intra, cfg, state_v_first, port):
 @pytest.mark.multigpu
 @pytest.mark.parametrize("cu_list, world_size, num_k_heads, num_v_heads, g_scale", CONFIGS)
 @pytest.mark.parametrize("enable_intra", MODES)
+@pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
 @pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
 def test_cp_zigzag(cu_list, world_size, num_k_heads, num_v_heads, g_scale,
-                   enable_intra, state_v_first):
+                   enable_intra, dtype, state_v_first):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs >= {world_size} GPUs, found {torch.cuda.device_count()}")
 
     cfg = (cu_list, world_size, num_k_heads, num_v_heads, g_scale)
     mp.start_processes(
         _cp_worker,
-        args=(world_size, enable_intra, cfg, state_v_first, _free_port()),
+        args=(world_size, enable_intra, cfg, dtype, state_v_first, _free_port()),
         nprocs=world_size,
         join=True,
         start_method="spawn",

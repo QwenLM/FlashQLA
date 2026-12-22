@@ -37,6 +37,7 @@ def tilelang_fused_chunk_gdr_bwd(
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
+    is_fp16 = qkva_dtype in (torch.float16, "float16", "fp16")
 
     if is_varlen:
         q_shape = (1, num_tokens, Hg, DK)
@@ -236,8 +237,8 @@ def tilelang_fused_chunk_gdr_bwd(
             tx = T.get_thread_binding()
 
             PRODUCER_NREG = 24
-            CONSUMER_K_NREG = 144
-            CONSUMER_A_NREG = 184
+            CONSUMER_K_NREG = 136 if is_fp16 else 144
+            CONSUMER_A_NREG = 192 if is_fp16 else 184
             CONSUMER_S_NREG = 160
 
             # Prefetch the last chunk of data
@@ -750,7 +751,11 @@ def tilelang_fused_chunk_gdr_bwd(
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         da_fragment[j_s, j_t] *= mask_fragment[j_s, j_t]
                     # dg += sum((dPg * P) - (dPg * P)^T)
-                    T.copy(tmp_shared_1_1, p_fragment)
+                    # For fp16, keep fp32 Pg in p_fragment registers instead of
+                    # reloading from fp16 tmp_shared_1_1, which flushes small
+                    # strong-decay entries (< 2^-25) to zero.
+                    if not is_fp16:
+                        T.copy(tmp_shared_1_1, p_fragment)
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         p_fragment[j_s, j_t] *= dp_fragment[j_s, j_t]
                     # dP = s * G * dPg
@@ -970,18 +975,7 @@ def tilelang_fused_chunk_gdr_bwd(
                     if num_iters > 0:
                         T.barrier_arrive(bar_00)
 
-                elif tx < 384 + 64:  # TODO: set padding to 0
-                    if bb == batch_size - 1:
-                        for j_s, j_v in T.Parallel(block_S, DV):
-                            if seq_end_idx + j_s < num_tokens:
-                                dv[batch_idx, seq_end_idx + j_s, bh, j_v] = 0
-                        for j_s, j_k in T.Parallel(block_S, DK):
-                            if seq_end_idx + j_s < num_tokens:
-                                dq[batch_idx, seq_end_idx + j_s, bh, j_k] = 0
-                        for j_s, j_k in T.Parallel(block_S, DK):
-                            if seq_end_idx + j_s < num_tokens:
-                                dk[batch_idx, seq_end_idx + j_s, bh, j_k] = 0
-
+                elif tx < 384 + 64:
                     for i_s in T.serial(num_iters):
                         left = seq_start_idx + (num_iters - i_s - 1) * block_S
                         right = left + block_S
@@ -1031,7 +1025,41 @@ def tilelang_fused_chunk_gdr_bwd(
                         else:
                             T.copy(dqkv_shared, dq[batch_idx, left:right, bh, 0:DK])
 
-                elif tx < 384 + 96:  # TODO: set padding to 0
+                    # Epilogue: clear the full padding tail, not just one chunk
+                    # past the last sequence. Bulk-store a zeroed smem tile via
+                    # TMA (batched commit, single wait); one instruction per
+                    # chunk keeps the single store warp from becoming
+                    # issue-bound. dqkv_shared is dead after the loop (DK == DV),
+                    # so reuse it instead of extra smem.
+                    if is_varlen and bb == batch_size - 1:
+                        tail_rows = T.alloc_var("int32")
+                        tail_rows = (num_tokens - seq_end_idx) % block_S
+                        T.clear(dqkv_shared)
+                        T.fence_proxy_async()
+                        for i_p in T.serial((num_tokens - seq_end_idx) // block_S):
+                            T.tma_copy(
+                                dqkv_shared,
+                                dv[batch_idx, seq_end_idx + i_p * block_S : seq_end_idx + (i_p + 1) * block_S, bh, 0:DV],
+                            )
+                            T.tma_copy(
+                                dqkv_shared,
+                                dq[batch_idx, seq_end_idx + i_p * block_S : seq_end_idx + (i_p + 1) * block_S, bh, 0:DK],
+                            )
+                            T.tma_copy(
+                                dqkv_shared,
+                                dk[batch_idx, seq_end_idx + i_p * block_S : seq_end_idx + (i_p + 1) * block_S, bh, 0:DK],
+                            )
+                        T.tma_store_arrive()
+                        T.tma_store_wait(0, False)
+                        for j_s, j_v8 in T.Parallel(tail_rows, DV // 8):
+                            for j_v in T.vectorized(8):
+                                dv[batch_idx, seq_end_idx + (num_tokens - seq_end_idx) // block_S * block_S + j_s, bh, j_v8 * 8 + j_v] = 0
+                        for j_s, j_k8 in T.Parallel(tail_rows, DK // 8):
+                            for j_k in T.vectorized(8):
+                                dq[batch_idx, seq_end_idx + (num_tokens - seq_end_idx) // block_S * block_S + j_s, bh, j_k8 * 8 + j_k] = 0
+                                dk[batch_idx, seq_end_idx + (num_tokens - seq_end_idx) // block_S * block_S + j_s, bh, j_k8 * 8 + j_k] = 0
+
+                elif tx < 384 + 96:
                     for i_s in T.serial(num_iters - 1):
                         chunk_idx = num_iters - i_s - 2
                         left = seq_start_idx + chunk_idx * block_S
@@ -1088,14 +1116,6 @@ def tilelang_fused_chunk_gdr_bwd(
                         T.barrier_arrive(bar_02)
 
                 else:
-                    if bb == batch_size - 1:
-                        for j_s in T.Parallel(block_S):
-                            if seq_end_idx + j_s < num_tokens:
-                                dg[batch_idx, seq_end_idx + j_s, bh] = 0
-                        for j_s in T.Parallel(block_S):
-                            if seq_end_idx + j_s < num_tokens:
-                                db[batch_idx, seq_end_idx + j_s, bh] = 0
-
                     for i_s in T.serial(num_iters):
                         left = seq_start_idx + (num_iters - i_s - 1) * block_S
 
@@ -1124,6 +1144,13 @@ def tilelang_fused_chunk_gdr_bwd(
                             for j_s in T.Parallel(block_S):
                                 db[batch_idx, left + j_s, bh] = db_shared[j_s]
 
+                    # Epilogue: clear the full padding tail, not just one chunk
+                    # past the last sequence.
+                    if is_varlen and bb == batch_size - 1:
+                        for j_pad in T.Parallel(num_tokens - seq_end_idx):
+                            dg[batch_idx, seq_end_idx + j_pad, bh] = 0
+                            db[batch_idx, seq_end_idx + j_pad, bh] = 0
+
     return tilelang_fused_chunk_gdr_bwd_kernel
 
 
@@ -1142,7 +1169,7 @@ def fused_gdr_bwd(
     chunk_size: int = 64,
     state_v_first: bool = False,
 ):
-    batch_size, num_tokens, Hg, K = k.shape
+    batch_size, _, Hg, K = k.shape
     _, _, H, V = v.shape
     scale = scale or K ** (-0.5)
     assert K == V == 128

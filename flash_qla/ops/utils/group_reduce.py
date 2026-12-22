@@ -33,26 +33,25 @@ def tilelang_group_reduce_vector(
         with T.Kernel(
             tilelang.cdiv(num_tokens, block_size), Hg, batch_size, threads=128
         ) as (bt, bhg, bb):
-            buffer_fragment = T.alloc_fragment((block_size, DK), dtype=accum_dtype)
             result_fragment = T.alloc_fragment((block_size, DK), dtype=accum_dtype)
 
             T.clear(result_fragment)
             for i in T.serial(group_size):
-                T.copy(
-                    buffer[
-                        bb,
-                        bt * block_size : (bt + 1) * block_size,
-                        bhg * group_size + i,
-                        0:DK,
-                    ],
-                    buffer_fragment,
-                )
+                # Predicated direct accumulation avoids OOB zero-fill broadcasts
+                # (which trigger a TileLang sm100 pack_float16x4(__half) bug on
+                # fp16 256-bit T.copy) while preserving 256-bit global loads/stores
+                # and avoiding any shared-memory staging.
                 for j, k in T.Parallel(block_size, DK):
-                    result_fragment[j, k] += buffer_fragment[j, k]
-            T.copy(
-                result_fragment,
-                result[bb, bt * block_size : (bt + 1) * block_size, bhg, 0:DK],
-            )
+                    if bt * block_size + j < num_tokens:
+                        result_fragment[j, k] += buffer[
+                            bb,
+                            bt * block_size + j,
+                            bhg * group_size + i,
+                            k,
+                        ]
+            for j, k in T.Parallel(block_size, DK):
+                if bt * block_size + j < num_tokens:
+                    result[bb, bt * block_size + j, bhg, k] = result_fragment[j, k]
 
     return tilelang_group_reduce_vector_kernel
 

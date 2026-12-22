@@ -9,10 +9,21 @@ import torch
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from ref_cp import ref_warmup, ref_warmup_bidi, ref_scan, rel_max, THRESHOLD
+from ref_gdr import torch_w_u_fwd, torch_chunk_dv_bwd, torch_chunk_gdr_bwd
 from arch_utils import ARCH
+from gdr_common import (
+    DATA_DTYPES,
+    DATA_DTYPE_IDS,
+    REF_DTYPE,
+    chunk_gated_delta_rule_fwd_qla,
+    chunk_gated_delta_rule_fwd_ref,
+    make_inputs,
+    assert_relative,
+)
 from flash_qla.ops.gated_delta_rule.chunk import (
     CHUNK_SIZE,
     _CP_SUPPORTS_SLOT_SCAN,
+    fused_gdr_dh,
     get_warmup_chunks,
     get_warmup_chunks_bidi,
     correct_initial_states,
@@ -200,10 +211,12 @@ _CORRECTION_SHAPES = [
 _FWD_BUF_DTYPES = [
     pytest.param(torch.float32, torch.float32, id="fp32"),
     pytest.param(torch.bfloat16, torch.bfloat16, id="legacy-bf16"),
+    pytest.param(torch.float16, torch.float16, id="legacy-fp16"),
 ]
 _BWD_BUF_DTYPES = [
     pytest.param(torch.float32, torch.float32, id="fp32"),
-    pytest.param(torch.float32, torch.bfloat16, id="legacy-mixed"),
+    pytest.param(torch.float32, torch.bfloat16, id="legacy-mixed-bf16"),
+    pytest.param(torch.float32, torch.float16, id="legacy-mixed-fp16"),
 ]
 
 @pytest.mark.gpu
@@ -378,15 +391,18 @@ def test_aggregate_card_state(
 @pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
 @pytest.mark.parametrize("reverse", [False, True], ids=["fwd", "bwd"])
 @pytest.mark.parametrize("use_raw_state", [False, True], ids=["zero-seed", "raw-seed"])
-@pytest.mark.parametrize("packed", [False, True], ids=["split-mixed", "packed-fp32"])
+@pytest.mark.parametrize(
+    "packed_mode",
+    ["packed-fp32", "split-bf16", "split-fp16"],
+)
 @pytest.mark.parametrize("fallback_pattern", ["all", "random"])
 def test_correct_states_slots_precision(
-    is_zigzag, num_heads, state_v_first, reverse, use_raw_state, packed, fallback_pattern,
+    is_zigzag, num_heads, state_v_first, reverse, use_raw_state, packed_mode, fallback_pattern,
 ):
     """Indirect reads and sparse/scattered writes against a logical-order fp64 scan.
 
     The h/M rows deliberately have unrelated addresses in the packed gather. The split
-    mixed-dtype case exercises the fallback used by older state producers.
+    mixed-dtype cases exercise the fallback used by older bf16/fp16 state producers.
     """
     if not _CP_SUPPORTS_SLOT_SCAN:
         pytest.skip("slot scan not built for this architecture")
@@ -395,7 +411,7 @@ def test_correct_states_slots_precision(
     ht, mt, fallback = _make_scan_inputs(
         seq_map, n_cp, H, state_v_first=state_v_first, fallback_pattern=fallback_pattern,
     )
-    if packed:
+    if packed_mode == "packed-fp32":
         h_slot = torch.tensor([11, 0, 9, 6, 15, 2, 13, 4], dtype=torch.int32, device=DEVICE)
         m_slot = torch.tensor([10, 1, 8, 7, 14, 3, 12, 5], dtype=torch.int32, device=DEVICE)
         h_buffer = torch.empty((2 * n_cp, H, K, V), device=DEVICE)
@@ -404,7 +420,7 @@ def test_correct_states_slots_precision(
         h_slot = torch.tensor([5, 0, 4, 3, 7, 1, 6, 2], dtype=torch.int32, device=DEVICE)
         m_slot = h_slot
         h_buffer = torch.empty_like(ht)
-        mt = mt.bfloat16()
+        mt = mt.to(torch.bfloat16 if packed_mode == "split-bf16" else torch.float16)
         m_buffer = torch.empty_like(mt)
     h_buffer[h_slot.long()] = ht
     m_buffer[m_slot.long()] = mt
@@ -491,10 +507,12 @@ def _zigzag_maps(cp, D, rank, device):
 @pytest.mark.parametrize(
     "h_dtype, m_dtype",
     [
-        pytest.param(torch.bfloat16, torch.bfloat16, id="prod-fwd"),
-        # the backward's real pairing: fp32 dh against the bf16 M cached in the forward.
+        pytest.param(torch.bfloat16, torch.bfloat16, id="prod-fwd-bf16"),
+        pytest.param(torch.float16, torch.float16, id="prod-fwd-fp16"),
+        # the backward's real pairing: fp32 dh against the bf16/fp16 M cached in the forward.
         # dtypes differ, so h and M cannot ride one cat-packed tensor.
-        pytest.param(torch.float32, torch.bfloat16, id="prod-bwd"),
+        pytest.param(torch.float32, torch.bfloat16, id="prod-bwd-bf16"),
+        pytest.param(torch.float32, torch.float16, id="prod-bwd-fp16"),
     ],
 )
 def test_correct_states_zigzag(cp, D, state_v_first, use_raw_state, reverse,
@@ -555,3 +573,97 @@ def test_correct_states_zigzag(cp, D, state_v_first, use_raw_state, reverse,
         f"cat-packed fold differs from reindex+fold: "
         f"max |delta|={(got_cat.float() - ref.float()).abs().max():.3e}"
     )
+
+
+# ===========================================================================
+# fused_gdr_dh (CP backward preprocessing)
+# ===========================================================================
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+@pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+@pytest.mark.parametrize("use_dht", [False, True], ids=["no_dht", "dht"])
+@pytest.mark.parametrize("mode", ["dense", "ragged", "warmup"])
+def test_cp_dh(dtype, state_v_first, use_dht, mode):
+    """Check dh/dh0 against the independent w/dv recurrence, including zero warmup."""
+    total_tokens = 5 * CHUNK_SIZE
+    boundaries = None if mode == "dense" else [0, 1, CHUNK_SIZE + 10, 4 * CHUNK_SIZE + 12]
+    data = make_inputs(
+        2 if mode == "dense" else 1, total_tokens, 2, 4,
+        mode != "dense", boundaries, True, state_v_first, dtype=dtype,
+    )
+    q, k, v, g, beta, do, h0_ref, dht_ref, h0, dht, cu, scale = data
+    g[:] = -0.001
+    g[:, :, 0] = 0
+    g_ref, _, A_ref, _, _ = chunk_gated_delta_rule_fwd_ref(
+        q.double(), k.double(), v.double(), g.double(), beta.double(),
+        scale=scale, initial_state=h0_ref, cu_seqlens=cu, chunk_size=CHUNK_SIZE,
+    )
+    g_qla, A, _, _, _, _ = chunk_gated_delta_rule_fwd_qla(
+        q, k, v, g, beta, scale, h0, cu, auto_cp=False,
+    )
+    warm = None
+    if mode == "warmup":
+        warm = torch.tensor(
+            [[0, 1, 1, 1], [0, 1, 2, 2], [0, 1, 2, 4]],
+            device=DEVICE, dtype=cu.dtype,
+        )
+    dh, dh0 = fused_gdr_dh(
+        q, k, A, g_qla, beta, do, dht if use_dht else None,
+        scale=scale, cu_seqlens=cu, num_warmup_chunks=warm,
+        state_v_first=state_v_first,
+    )
+    if state_v_first:
+        dh, dh0 = dh.transpose(-1, -2), dh0.transpose(-1, -2)
+    assert dh0.dtype == torch.float32 and dh.dtype == dtype
+    expected_dh0 = torch.zeros_like(dh0).double()
+    w, _ = torch_w_u_fwd(
+        k.double(), v.double(), g_ref, beta.double(), A_ref, cu,
+    )
+    qh = q.double().repeat_interleave(2, dim=2)
+    kh = k.double().repeat_interleave(2, dim=2)
+    lengths = (
+        [total_tokens, total_tokens]
+        if mode == "dense"
+        else [boundaries[i + 1] - boundaries[i] for i in range(len(boundaries) - 1)]
+    )
+    offset, chunk_offset = 0, 0
+    for seq, length in enumerate(lengths):
+        batch = seq if mode == "dense" else 0
+        start = 0 if mode == "dense" else offset
+        nchunks = (length + CHUNK_SIZE - 1) // CHUNK_SIZE
+        for head in range(4):
+            count = nchunks if warm is None else min(nchunks, int(warm[seq, head]))
+            terminal = dht_ref[seq:seq + 1, head:head + 1].double() if use_dht else None
+            if count == 0:
+                if terminal is not None:
+                    expected_dh0[seq, head] = terminal[0, 0]
+                continue
+            stop = start + min(length, count * CHUNK_SIZE)
+            sl = (slice(batch, batch + 1), slice(start, stop), slice(head, head + 1))
+            qs, ks, gs, dos, ws = (x[sl] for x in (qh, kh, g_ref, do.double(), w))
+            dvs = torch_chunk_dv_bwd(
+                qs, ks, gs, dos, scale=scale, chunk_size=CHUNK_SIZE,
+            )
+            ref_dh, ref_dh0, _ = torch_chunk_gdr_bwd(
+                qs, ks, ws, gs, dos, dvs,
+                h0=torch.zeros_like(terminal) if use_dht
+                else torch.zeros((1, 1, K, V), device=DEVICE, dtype=REF_DTYPE),
+                dht=terminal, scale=scale, chunk_size=CHUNK_SIZE,
+            )
+            dest = 0 if mode == "dense" else chunk_offset
+            assert_relative(
+                dh[batch, dest:dest + count, head],
+                ref_dh[0, :, 0],
+                f"dh[seq={seq}, head={head}]",
+            )
+            expected_dh0[seq, head] = ref_dh0[0, 0]
+        offset += length
+        chunk_offset += nchunks
+    assert_relative(dh0, expected_dh0, "dh0")
+    _, only_dh0 = fused_gdr_dh(
+        q, k, A, g_qla, beta, do, dht if use_dht else None,
+        output_dh=False, scale=scale, cu_seqlens=cu,
+        num_warmup_chunks=warm, state_v_first=state_v_first,
+    )
+    assert torch.equal(only_dh0, dh0.transpose(-1, -2) if state_v_first else dh0)

@@ -31,7 +31,8 @@ RTOL = 0.02
 HEAD_DIM_K = 128
 HEAD_DIM_V = 128
 REF_DTYPE = torch.float64
-DATA_DTYPE = torch.bfloat16
+DATA_DTYPES = (torch.bfloat16, torch.float16)
+DATA_DTYPE_IDS = ("bf16", "fp16")
 DEVICE = "cuda"
 
 
@@ -84,21 +85,21 @@ def chunk_gated_delta_rule_bwd_qla(
 def make_inputs(
     batch_size, num_tokens, num_k_heads, num_v_heads,
     varlen, cu_seqlens_list, use_h0, state_v_first, seed=42,
-    *, long_memory=False, strong_decay=False,
+    *, dtype=torch.bfloat16, long_memory=False, strong_decay=False,
 ):
     torch.manual_seed(seed)
 
     q = l2norm(torch.randn(
         batch_size, num_tokens, num_k_heads, HEAD_DIM_K,
-        device=DEVICE, dtype=DATA_DTYPE,
+        device=DEVICE, dtype=dtype,
     ))
     k = l2norm(torch.randn(
         batch_size, num_tokens, num_k_heads, HEAD_DIM_K,
-        device=DEVICE, dtype=DATA_DTYPE,
+        device=DEVICE, dtype=dtype,
     ))
     v = torch.randn(
         batch_size, num_tokens, num_v_heads, HEAD_DIM_V,
-        device=DEVICE, dtype=DATA_DTYPE,
+        device=DEVICE, dtype=dtype,
     )
 
     A = torch.rand(num_v_heads, device=DEVICE, dtype=torch.float32) * 16
@@ -118,8 +119,10 @@ def make_inputs(
 
     if long_memory:
         # Weak decay and weak updates preserve history across many CP partitions.
-        g.fill_(math.log1p(-2 ** -20))
-        beta.fill_(2 ** -16)
+        # Keep fp16 beta above the subnormal cliff: prepare_h stages -beta * (A^T @ K)
+        # into fp16 smem (K RMS ~ 2^-3.5), where beta=2^-16 drops deep into subnormals.
+        g.fill_(math.log1p(2 ** -20))
+        beta.fill_(2 ** -12 if dtype == torch.float16 else 2 ** -16)
 
     if strong_decay:
         g = -16 * torch.nn.functional.softplus(gate_input + dt_bias)
@@ -195,7 +198,7 @@ def make_inputs(
     )
 
 
-def assert_relative(actual, expected, name, rtol=RTOL):
+def assert_relative(actual, expected, name, rtol=RTOL, atol=0.0):
     if actual.shape[1] > expected.shape[1]:  # Padded
         assert not torch.any(torch.isnan(actual[:, expected.shape[1]:])), (
             f"{name}: got NaN in padded area"
@@ -203,7 +206,7 @@ def assert_relative(actual, expected, name, rtol=RTOL):
         actual = actual[:, :expected.shape[1]]
     error = torch.linalg.vector_norm(actual.double() - expected.double()).item()
     reference = torch.linalg.vector_norm(expected.double()).item()
-    assert error <= reference * RTOL, (
+    assert error <= reference * rtol + atol, (
         f"{name}: error={error:.6f}, reference={reference:.6f}, "
-        f"relative={error / reference:.6f} > rtol={rtol}"
+        f"relative={error / max(reference, 1e-30):.6f} > rtol={rtol}"
     )
