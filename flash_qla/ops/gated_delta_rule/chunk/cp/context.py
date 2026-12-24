@@ -275,6 +275,7 @@ def _build_cp_context_impl(
         # zigzag fold then runs at per-owned-chunk granularity on the aggregated states.
         intra_ctx = _calc_intra_cp_seqs(
             raw_cu_seqlens=inter_ctx.cu_seqlens, chunk_size=CHUNK_SIZE,
+            cu_seqlens_cpu=inter_ctx.cu_seqlens_cpu,
             num_v_heads=num_v_heads, g=g if AUTOCP_MODEL else None,
             is_train=is_train, force_intra_cp=force_intra_cp,
         )
@@ -314,6 +315,7 @@ def _build_cp_context_impl(
         )
         intra_ctx = _calc_intra_cp_seqs(
             raw_cu_seqlens=inter_ctx.cu_seqlens,
+            cu_seqlens_cpu=inter_ctx.cu_seqlens_cpu,
             chunk_size=CHUNK_SIZE,
             num_v_heads=num_v_heads,
             g=g if AUTOCP_MODEL else None,
@@ -354,6 +356,7 @@ def _build_cp_context_impl(
         )
         return _calc_intra_cp_seqs(
             raw_cu_seqlens=cu_seqlens,
+            cu_seqlens_cpu=cu_seqlens_cpu,
             chunk_size=CHUNK_SIZE,
             num_v_heads=num_v_heads,
             g=g if AUTOCP_MODEL else None,
@@ -614,10 +617,12 @@ def _build_intra_cp_context(
     chunk_size: int,
     num_chunks: list[int],
     max_local_chunks: int,
+    raw_cu_seqlens_list: list[int] | None = None,
 ) -> FlashQLACPContext:
     device = raw_cu_seqlens.device
     seqlen_dtype = raw_cu_seqlens.dtype
-    raw_cu_seqlens_list = copy_to_host(raw_cu_seqlens).tolist()
+    if raw_cu_seqlens_list is None:
+        raw_cu_seqlens_list = copy_to_host(raw_cu_seqlens).tolist()
 
     cp_cu_seqlens = []
     ht_mask = []
@@ -648,19 +653,19 @@ def _build_intra_cp_context(
 
     cp_cu_seqlens_cpu = torch.tensor(cp_cu_seqlens, dtype=seqlen_dtype, device="cpu")
     cp_cu_seqlens = copy_to_device(
-        cp_cu_seqlens_cpu, device
+        cp_cu_seqlens_cpu, device, non_blocking=True
     )
     seq_map_c2r = copy_to_device(
-        torch.tensor(seq_map_c2r, dtype=seqlen_dtype, device="cpu"), device
+        torch.tensor(seq_map_c2r, dtype=seqlen_dtype, device="cpu"), device, non_blocking=True
     )
     seq_map_r2c = copy_to_device(
-        torch.tensor(seq_map_r2c, dtype=seqlen_dtype, device="cpu"), device
+        torch.tensor(seq_map_r2c, dtype=seqlen_dtype, device="cpu"), device, non_blocking=True
     )
     ht_mask = copy_to_device(
-        torch.tensor(ht_mask, dtype=torch.bool, device="cpu"), device
+        torch.tensor(ht_mask, dtype=torch.bool, device="cpu"), device, non_blocking=True
     )
     ht_mask_bwd = copy_to_device(
-        torch.tensor(ht_mask_bwd, dtype=torch.bool, device="cpu"), device
+        torch.tensor(ht_mask_bwd, dtype=torch.bool, device="cpu"), device, non_blocking=True
     )
 
     return FlashQLACPContext(
@@ -683,8 +688,11 @@ def _calc_intra_cp_seqs(
     g: torch.Tensor | None = None,
     is_train: bool = False,
     force_intra_cp: bool = False,
+    cu_seqlens_cpu: torch.Tensor | None = None,
 ) -> FlashQLACPContext:
-    raw_cu_seqlens_list = copy_to_host(raw_cu_seqlens).tolist()
+    if cu_seqlens_cpu is None:
+        cu_seqlens_cpu = copy_to_host(raw_cu_seqlens)
+    raw_cu_seqlens_list = cu_seqlens_cpu.tolist()
     seqlens = [raw_cu_seqlens_list[i + 1] - raw_cu_seqlens_list[i]
                for i in range(len(raw_cu_seqlens_list) - 1)]
     num_chunks = [tilelang.cdiv(x, chunk_size) for x in seqlens]
@@ -714,7 +722,7 @@ def _calc_intra_cp_seqs(
         return FlashQLACPContext(is_intra=False, cu_seqlens=raw_cu_seqlens)
 
     return _build_intra_cp_context(
-        raw_cu_seqlens, chunk_size, num_chunks, max_local_chunks)
+        raw_cu_seqlens, chunk_size, num_chunks, max_local_chunks, raw_cu_seqlens_list)
 
 
 # ---------------------------------------------------------------------------

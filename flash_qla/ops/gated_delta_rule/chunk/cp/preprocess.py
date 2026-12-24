@@ -147,13 +147,18 @@ def _gather_states(a, b, group, first_rank=0, end_rank=None):
 
 # ---------------------------------------------------------------------------
 # zigzag inter correction: gather per-owned-chunk (h, M), scan each document in
-# chunk order, and output this rank's owned chunks. SM120/SM121 reindex before scanning.
+# chunk order, and output this rank's owned chunks. PPU and SM120/SM121 reindex before scanning.
 # ---------------------------------------------------------------------------
 def _zigzag_reindex(packed_a, packed_b, cp_context):
-    """All-gather the packed (a, b) per-owned-chunk pair, unpack, flatten to
-    [world*n_local, ...] and index_select into per-document chunk order."""
+    """Gather both states once and materialize them in document order for the plain scan."""
     hm = pack_hm(packed_a, packed_b)
     ag_hm, _ = all_gather_into_tensor(hm, group=cp_context.group)
+    if packed_a.shape == packed_b.shape and packed_a.dtype == packed_b.dtype:
+        # Equal rows use the fused scan's slot maps directly, skipping both unpack copies.
+        rows = ag_hm.view(packed_a.dtype).view(-1, *packed_a.shape[1:])
+        return (rows.index_select(0, cp_context.fold_h_slot),
+                rows.index_select(0, cp_context.fold_m_slot))
+
     a_all, b_all = unpack_hm(ag_hm, packed_a, packed_b)
     a_flat = a_all.reshape(-1, *packed_a.shape[1:])
     b_flat = b_all.reshape(-1, *packed_b.shape[1:])

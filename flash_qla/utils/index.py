@@ -180,6 +180,9 @@ def prepare_varlen_metadata(
             cu_seqlens_cpu=cu_seqlens_cpu, is_train=is_train,
             force_intra_cp=force_intra_cp,
         )
+        if cp_context.is_intra:
+            # Prepare the partition boundaries on the host before the first scan.
+            prepare_varlen_metadata(cp_context.intra_cp_cu_seqlens, cp_context.intra_cp_cu_seqlens_cpu)
 
     cu_seqlens._flash_qla_prepared_varlen = PreparedVarlen(
         chunk_size=CHUNK_SIZE,
