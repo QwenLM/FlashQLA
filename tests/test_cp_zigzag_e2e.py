@@ -53,6 +53,7 @@ CONFIGS = [
     pytest.param([0, 2048], 4, 8, 8, 1.0, id="short-ws4"),
     pytest.param([0, 4096], 2, 8, 16, 1 / 16, id="gva-ws2"),
     pytest.param([0, 3072, 6144, 9216], 2, 4, 4, 1.0, id="three-ws2"),
+    pytest.param([0, 520, 1544, 3592, 7688], 4, 4, 12, 1 / 16, id="ragged-gva-ws4"),
 ]
 
 # enable_intra composes the intra-card occupancy split on top of the zigzag ownership

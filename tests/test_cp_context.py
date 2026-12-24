@@ -17,6 +17,7 @@ from flash_qla.ops.gated_delta_rule.chunk.cp.context import (
     _calc_inter_cp_seqs_zigzag,
 )
 from flash_qla.ops.gated_delta_rule.chunk.cp.comm import pack_hm, pack_states, unpack_hm
+from flash_qla.utils.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_varlen_metadata
 
 from ref_context import ref_intra_context, ref_inter_context
 
@@ -243,6 +244,30 @@ def test_zigzag_fold_slots_on_cpu(world_size, dtype):
         assert owned.sum().item() == local.numel()
         local[ctx.fold_out_slot[owned].long()] = expected_h[owned]
         assert torch.equal(local, h_by_rank[rank])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [256, 8192])
+def test_prepared_auto_cp_uses_host_lengths(tokens):
+    cu_cpu = torch.tensor([0, tokens], dtype=torch.int32)
+    cu = cu_cpu.to(DEV)
+    expected = build_cp_context(cu.clone(), enable_inter=False, num_v_heads=4)
+    mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        prepare_varlen_metadata(cu, cu_cpu, num_v_heads=4)
+        actual = build_cp_context(cu, enable_inter=False, num_v_heads=4)
+        if actual.is_intra:
+            offsets, total = prepare_chunk_offsets(actual.intra_cp_cu_seqlens, CHUNK_SIZE)
+            indices = prepare_chunk_indices(actual.intra_cp_cu_seqlens, CHUNK_SIZE)
+            assert total == tokens // CHUNK_SIZE
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+    assert actual.is_intra == expected.is_intra
+    if actual.is_intra:
+        torch.testing.assert_close(actual.intra_cp_cu_seqlens, expected.intra_cp_cu_seqlens)
+        torch.testing.assert_close(offsets, prepare_chunk_offsets(expected.intra_cp_cu_seqlens, CHUNK_SIZE)[0])
+        torch.testing.assert_close(indices, prepare_chunk_indices(expected.intra_cp_cu_seqlens, CHUNK_SIZE))
 
 
 @pytest.mark.gpu
