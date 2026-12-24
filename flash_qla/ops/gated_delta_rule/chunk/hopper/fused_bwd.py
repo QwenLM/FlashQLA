@@ -32,6 +32,7 @@ def tilelang_fused_chunk_gdr_bwd(
     is_varlen,
     use_dht,
     state_v_first,
+    store_dh0=True,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -449,10 +450,11 @@ def tilelang_fused_chunk_gdr_bwd(
                     T.copy(dh_fragment, tmp_shared_4_1)
                     T.fence_proxy_async()
 
-                if state_v_first:
-                    T.copy(dh_fragment, dh0[bb, bh, 0:DV, 0:DK])
-                else:
-                    T.copy(dh_fragment, dh0[bb, bh, 0:DK, 0:DV])
+                if store_dh0:
+                    if state_v_first:
+                        T.copy(dh_fragment, dh0[bb, bh, 0:DV, 0:DK])
+                    else:
+                        T.copy(dh_fragment, dh0[bb, bh, 0:DK, 0:DV])
 
             elif tx < 256:
                 T.set_max_nreg(CONSUMER_K_NREG, 1)
@@ -1168,6 +1170,7 @@ def fused_gdr_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     state_v_first: bool = False,
+    output_dh0: bool = True,
 ):
     batch_size, _, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -1202,7 +1205,7 @@ def fused_gdr_bwd(
     dv = torch.empty_like(v)
     dg = torch.empty_like(g)
     db = torch.empty_like(b)
-    dh0 = torch.empty_like(dht)
+    dh0 = torch.empty_like(dht) if output_dh0 else None
 
     tilelang_fused_chunk_gdr_bwd_kernel = tilelang_fused_chunk_gdr_bwd(
         H,
@@ -1220,6 +1223,7 @@ def fused_gdr_bwd(
         accum_dtype="float32",
         is_varlen=is_varlen,
         use_dht=use_dht,
+        store_dh0=output_dh0,
         state_v_first=state_v_first,
     )
     tilelang_fused_chunk_gdr_bwd_kernel(
@@ -1239,7 +1243,7 @@ def fused_gdr_bwd(
         dv,
         dg,
         db,
-        dh0,
+        dh0 if output_dh0 else dht,
     )
 
     return dq, dk, dv, dg, db, dh0

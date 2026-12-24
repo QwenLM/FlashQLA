@@ -55,6 +55,7 @@ def tilelang_fused_chunk_gdr_bwd(
     use_dht,
     state_v_first,
     enable_aiu=False,
+    store_dh0=True,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -975,7 +976,7 @@ def tilelang_fused_chunk_gdr_bwd(
                     for j_s in T.Parallel(block_S):
                         db[batch_idx, left + j_s, bh] = db_shared[j_s]
 
-            if use_dht:
+            if store_dh0:
                 if state_v_first:
                     T.copy(dh_fragment, dh0[bb, bh, 0:DV, 0:DK])
                 else:
@@ -1017,6 +1018,7 @@ def fused_gdr_bwd(
     cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     state_v_first: bool = False,
+    output_dh0: bool = True,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -1051,7 +1053,7 @@ def fused_gdr_bwd(
     dv = torch.empty_like(v)
     dg = torch.empty_like(g)
     db = torch.empty_like(b)
-    dh0 = torch.empty_like(dht)
+    dh0 = torch.empty_like(dht) if output_dh0 else None
 
     tilelang_fused_chunk_gdr_bwd_kernel = tilelang_fused_chunk_gdr_bwd(
         H,
@@ -1069,6 +1071,7 @@ def fused_gdr_bwd(
         accum_dtype="float32",
         is_varlen=is_varlen,
         use_dht=use_dht,
+        store_dh0=output_dh0,
         state_v_first=state_v_first,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd),
@@ -1090,7 +1093,7 @@ def fused_gdr_bwd(
         dv,
         dg,
         db,
-        dh0,
+        dh0 if output_dh0 else dht,
     )
 
     return dq, dk, dv, dg, db, dh0
