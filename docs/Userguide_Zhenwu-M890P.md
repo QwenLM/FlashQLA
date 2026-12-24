@@ -15,7 +15,7 @@ to support FlashQLA on Zhenwu M890P
 
 #### We optimize
 
-Besides same algorithm built on FlashQLA's fused-kernel design and auto-CP framework, we optimzie kernels based on features of Zhenwu M890P
+Besides same algorithm built on FlashQLA's fused-kernel design and auto-CP framework, we optimize kernels based on features of Zhenwu M890P
 
 - **Intrinsic MMA and single-loop pipelining** — hand-written ldmatrix/MMA replaces the
   generic GEMM path in `fused_fwd` and `prepare_h`, with the next chunk prefetched inside
