@@ -103,7 +103,7 @@ def _h_for_bwd(fused_gdr_h, k, v, a, g, b, h0, cu, svf):
 
 
 def _warm_bwd_main(fused_gdr_bwd, q, k, v, a, g, b, do, h, cu, cs, svf, cfg):
-    # fused_gdr_bwd keys on (is_varlen, use_dht, state_v_first). Warm use_dht both.
+    # Warm both terminal-gradient variants for the configured initial state.
     rb = (len(cu) - 1) if cu is not None else k.shape[0]
     H, K, V = v.shape[-2], k.shape[-1], v.shape[-1]
     dht = torch.randn(
@@ -112,7 +112,7 @@ def _warm_bwd_main(fused_gdr_bwd, q, k, v, a, g, b, do, h, cu, cs, svf, cfg):
     for d in (dht, None):
         fused_gdr_bwd(
             q=q, k=k, v=v, a=a, g=g, b=b, do=do, dht=d, h=h, scale=cfg.scale,
-            cu_seqlens=cu, chunk_size=cs, state_v_first=svf,
+            cu_seqlens=cu, chunk_size=cs, state_v_first=svf, output_dh0=cfg.use_initial_state,
         )
 
 
@@ -274,7 +274,7 @@ def _warm_cp(cfg):
             dht_main = _h0(P, H, K, V, svf, device)  # cp_dht is a tensor -> use_dht=True
             fused_gdr_bwd(
                 q=q, k=k, v=v, a=a, g=g, b=b, do=do, dht=dht_main, h=h_main,
-                scale=cfg.scale, cu_seqlens=cu, chunk_size=cs, state_v_first=svf,
+                scale=cfg.scale, cu_seqlens=cu, chunk_size=cs, state_v_first=svf, output_dh0=cfg.use_initial_state,
             )
 
         # --- backward CP preprocessing ---

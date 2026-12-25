@@ -176,7 +176,7 @@ def measure_shape(spec: ShapeSpec, lcps, *, P: int, chunk: int = CHUNK_SIZE,
             return fused_gdr_bwd(
                 q=inp["q"], k=inp["k"], v=inp["v"], a=A, g=g_c, b=inp["beta"],
                 do=inp["do"], dht=None, h=h_states, scale=inp["scale"],
-                cu_seqlens=cp_cu,
+                cu_seqlens=cp_cu, output_dh0=False,
             )
 
         closures = {

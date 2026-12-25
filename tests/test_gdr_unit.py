@@ -280,6 +280,27 @@ def test_bwd_dg_strong_decay(
         )
 
 
+@pytest.mark.gpu
+@pytest.mark.m890p
+def test_dg_pair_precision():
+    from flash_qla import chunk_gated_delta_rule
+
+    # A single update at t=3 is read at t=7. Only the intervening gates contribute.
+    value = 1 + 2**-7
+    q = torch.zeros(1, 9, 2, 128, device=DEVICE, dtype=torch.bfloat16)
+    k = torch.zeros_like(q)
+    v = torch.zeros(1, 9, 4, 128, device=DEVICE, dtype=torch.bfloat16)
+    do = torch.zeros_like(v)
+    g = torch.zeros(1, 9, 4, device=DEVICE, requires_grad=True)
+    k[:, 3, :, 0] = v[:, 3, :, 0] = 1
+    q[:, 7, :, 0] = do[:, 7, :, 0] = value
+    o, _ = chunk_gated_delta_rule(q, k, v, g, torch.ones_like(g), scale=1.0, auto_cp=False)
+    dg, = torch.autograd.grad(o, g, do)
+    expected = torch.zeros_like(g)
+    expected[:, 4:8] = value * value
+    torch.testing.assert_close(dg, expected, rtol=0, atol=0)
+
+
 # ---------------------------------------------------------------------------
 # Forward CP cache
 # ---------------------------------------------------------------------------
@@ -658,7 +679,8 @@ def test_forced_cp_gradients(dtype, state_v_first, use_h0, boundaries):
 @pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
 @pytest.mark.parametrize("force_cp", [False, True], ids=["noncp", "cp"])
 @pytest.mark.parametrize("use_h0", [False, True], ids=["no_h0", "h0"])
-def test_e2e_autograd(dtype, use_h0, force_cp):
+@pytest.mark.parametrize("use_dht", [False, True], ids=["no_dht", "dht"])
+def test_e2e_autograd(dtype, use_h0, force_cp, use_dht):
     """Public autograd API end-to-end across dtypes."""
     from flash_qla.utils import l2norm
     from flash_qla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
@@ -680,7 +702,7 @@ def test_e2e_autograd(dtype, use_h0, force_cp):
     )
     dht = (
         torch.randn(nseq, Hv, HEAD_DIM_K, HEAD_DIM_V, dtype=torch.float32, device=DEVICE) / 8
-        if use_h0 else None
+        if use_dht else None
     )
     scale = HEAD_DIM_K ** -0.5
 
@@ -721,19 +743,20 @@ def test_e2e_autograd(dtype, use_h0, force_cp):
         q_g, k_g, v_g, g_g, b_g,
         scale=scale,
         initial_state=h0_g,
-        output_final_state=True,
+        output_final_state=use_dht,
         cu_seqlens=cu_seqlens,
+        auto_cp=force_cp,
         force_intra_cp=force_cp,
     )
     assert o.dtype == dtype
     loss = (o.float() * do.float()).sum()
-    if use_h0:
+    if use_dht:
         loss = loss + (ht * dht).sum()
     loss.backward()
 
     tag = str(dtype).split(".")[-1]
     assert_relative(o, o_ref, f"o ({tag})")
-    if use_h0:
+    if use_dht:
         assert_relative(ht, s_ref, f"ht ({tag})")
     assert_relative(q_g.grad, dq_ref, f"dq ({tag})")
     assert_relative(k_g.grad, dk_ref, f"dk ({tag})")
@@ -742,6 +765,28 @@ def test_e2e_autograd(dtype, use_h0, force_cp):
     assert_relative(b_g.grad, db_ref, f"db ({tag})")
     if use_h0:
         assert_relative(h0_g.grad, dh0_ref, f"dh0 ({tag})")
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+def test_initial_state_grad_without_final_state(state_v_first):
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, do, _, _, h0, _, _, _ = make_inputs(
+        1, 129, 2, 4, False, None, True, state_v_first,
+    )
+    h0.requires_grad_()
+    grads = []
+    for final in (True, False):
+        o, ht = chunk_gated_delta_rule(
+            q, k, v, g, beta, initial_state=h0, output_final_state=final, auto_cp=False,
+            state_v_first=state_v_first,
+        )
+        assert (ht is not None) == final
+        grads.append(torch.autograd.grad(o, h0, do)[0])
+    assert torch.count_nonzero(grads[0]) > 0
+    torch.testing.assert_close(grads[1], grads[0], rtol=0, atol=0)
 
 
 # ---------------------------------------------------------------------------
