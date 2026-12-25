@@ -325,8 +325,12 @@ def cp_preprocess_fwd(
         num_warmup[-1, :] = (cu_cpu[-1] - cu_cpu[-2] + chunk_size - 1) // chunk_size
         if N > 1:
             num_warmup[0, :] = (cu_cpu[1] - cu_cpu[0] + chunk_size - 1) // chunk_size
+        raw_h0 = initial_state
+        if raw_h0 is not None and not cp_context.is_first_rank:
+            raw_h0 = raw_h0.clone()
+            raw_h0[0] = 0
         _, ht, mt = fused_gdr_h(
-            k=k, v=v, a=a, g=g, b=beta, initial_state=initial_state,
+            k=k, v=v, a=a, g=g, b=beta, initial_state=raw_h0,
             output_final_state=True, output_h=False, cu_seqlens=cu,
             num_warmup_chunks=num_warmup, state_v_first=state_v_first,
         )
@@ -504,8 +508,12 @@ def cp_preprocess_bwd(
         cp_h0 = cp_cache.h0
         num_warmup = torch.zeros((N, Hv), dtype=cu.dtype, device=k.device)
         num_warmup[0, :] = (cu_cpu[1] - cu_cpu[0] + chunk_size - 1) // chunk_size
+        raw_dht = dht
+        if raw_dht is not None and not cp_context.is_last_rank:
+            raw_dht = raw_dht.clone()
+            raw_dht[-1] = 0
         _, dh = fused_gdr_dh(
-            q=q, k=k, a=a, g=g, b=beta, do=do, dht=dht,
+            q=q, k=k, a=a, g=g, b=beta, do=do, dht=raw_dht,
             output_dh0=True, output_dh=False, scale=scale, cu_seqlens=cu,
             num_warmup_chunks=num_warmup, state_v_first=state_v_first,
         )
