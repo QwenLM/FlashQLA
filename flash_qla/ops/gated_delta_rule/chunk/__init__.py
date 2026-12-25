@@ -87,6 +87,7 @@ def chunk_gated_delta_rule_fwd(
     enable_fwd_cp_cache: bool = False,
     cp_context: FlashQLACPContext | None = None,
     is_train: bool | None = None,
+    use_grouped_prepare: bool = False,
 ):
     if is_train is None:
         is_train = bool(enable_fwd_cp_cache)
@@ -96,17 +97,17 @@ def chunk_gated_delta_rule_fwd(
             k, v, cu_seqlens, auto_cp, is_train,
         )
 
-    g = chunk_local_cumsum(
-        g=g,
-        cu_seqlens=cp_context.cu_seqlens,
-        chunk_size=CHUNK_SIZE,
-    )
-    A = kkt_solve(
-        k=k,
-        b=beta,
-        cu_seqlens=cp_context.cu_seqlens,
-        chunk_size=CHUNK_SIZE,
-    )
+    prepared = None
+    if (use_grouped_prepare and CHUNK_SIZE == 32 and not is_train
+            and not enable_fwd_cp_cache and not cp_context.is_inter
+            and not state_v_first and not output_h):
+        from .blackwell_sm120.grouped_prepare import try_grouped_prepare
+        prepared = try_grouped_prepare(k, beta, g, cp_context.cu_seqlens)
+    if prepared is None:
+        g = chunk_local_cumsum(g=g, cu_seqlens=cp_context.cu_seqlens, chunk_size=CHUNK_SIZE)
+        A = kkt_solve(k=k, b=beta, cu_seqlens=cp_context.cu_seqlens, chunk_size=CHUNK_SIZE)
+    else:
+        g, A = prepared
     initial_state, cp_cache = cp_preprocess_fwd(
         cp_context, k=k, v=v, a=A, g=g, beta=beta,
         initial_state=initial_state,
@@ -236,6 +237,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cp_context=None,
         force_intra_cp: bool = False,
         is_train: bool = False,
+        use_grouped_prepare: bool = False,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -265,6 +267,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             enable_fwd_cp_cache=enable_fwd_cp_cache,
             cp_context=cp_context,
             is_train=is_train,
+            use_grouped_prepare=use_grouped_prepare,
         )
 
         ctx.save_for_backward(q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens)
@@ -321,6 +324,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             None,          # cp_context
             None,          # force_intra_cp
             None,          # is_train
+            None,          # use_grouped_prepare
         )
 
 
@@ -342,6 +346,7 @@ def chunk_gated_delta_rule(
     enable_fwd_cp_cache: bool = True,
     cp_context=None,
     force_intra_cp: bool = False,
+    use_grouped_prepare: bool = False,
 ):
     r"""
     Args:
@@ -386,6 +391,11 @@ def chunk_gated_delta_rule(
             Whether to bypass the intra-card CP decision and always split. Ignored when
             `auto_cp=False` (which disables intra CP outright) or when an explicit
             `cp_context` is passed. Intended for tests and profiling. Default: `False`.
+        use_grouped_prepare (Optional[bool]):
+            Try fused gate scan and KKT preparation for packed SM120 inference with
+            four value heads per key head, BF16 keys and FP32 gates/betas. Requires
+            cuda-bindings and NVRTC with SM120 support. Other layouts and training
+            use the normal path. Warm up before CUDA graph capture. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -478,6 +488,7 @@ def chunk_gated_delta_rule(
         cp_context,
         force_intra_cp,
         is_train,
+        use_grouped_prepare,
     )
 
     return o, final_state
