@@ -27,6 +27,7 @@ class PreparedVarlen:
     total_chunks: int
     chunk_indices: torch.Tensor
     cp_context: FlashQLACPContext | None = None
+    chunk_counts: tuple[int, ...] = ()
 
 
 def _same_key(a: Any, b: Any) -> bool:
@@ -125,16 +126,28 @@ def _fallback_prepare_chunk_indices(
     return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype)
 
 
+def _needs_ppu_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
+    from . import is_ppu
+
+    # The PPU selector needs ordered lengths only for H > P/4 and H * n <= P.
+    # A single sequence already has its length in total_chunks.
+    return 2 <= cu_seqlens.numel() - 1 <= 3 and is_ppu()
+
+
 @tensor_cache
 def _fallback_prepare_chunk_offsets(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
-) -> torch.LongTensor:
+) -> tuple[torch.Tensor, int, tuple[int, ...]]:
     seqlens = torch.diff(cu_seqlens)
     num_chunks_per_seq = (seqlens + chunk_size - 1) // chunk_size
     chunk_offsets = torch.zeros_like(cu_seqlens)
     chunk_offsets[1:] = torch.cumsum(num_chunks_per_seq, dim=0)
-    return chunk_offsets, copy_to_host(chunk_offsets[-1]).item()
+    if _needs_ppu_chunk_counts(cu_seqlens):
+        # Reuse the total's host transfer for the ordered PPU forward workload.
+        counts = tuple(copy_to_host(num_chunks_per_seq).tolist())
+        return chunk_offsets, sum(counts), counts
+    return chunk_offsets, copy_to_host(chunk_offsets[-1]).item(), ()
 
 
 def prepare_varlen_metadata(
@@ -168,7 +181,8 @@ def prepare_varlen_metadata(
     counts = (lengths + CHUNK_SIZE - 1) // CHUNK_SIZE
     offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
     # Match the original indices.eq(0).cumsum()-1 semantics, including empty documents.
-    positions = torch.cat([torch.arange(n) for n in counts.tolist()]) if counts.numel() else torch.empty(0, dtype=torch.long)
+    chunk_counts = counts.tolist()
+    positions = torch.cat([torch.arange(n) for n in chunk_counts]) if counts.numel() else torch.empty(0, dtype=torch.long)
     indices = torch.stack((positions.eq(0).cumsum(0) - 1, positions), dim=1)
 
     cp_context = None
@@ -190,6 +204,7 @@ def prepare_varlen_metadata(
         total_chunks=int(offsets[-1]),
         chunk_indices=copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype, non_blocking=True),
         cp_context=cp_context,
+        chunk_counts=tuple(chunk_counts) if _needs_ppu_chunk_counts(cu_seqlens) else (),
     )
     return cu_seqlens
 
@@ -201,10 +216,17 @@ def prepare_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Te
     return _fallback_prepare_chunk_indices(cu_seqlens, chunk_size)
 
 
+def prepare_chunk_layout(
+    cu_seqlens: torch.Tensor, chunk_size: int,
+) -> tuple[torch.Tensor, int, tuple[int, ...]]:
+    prepared = getattr(cu_seqlens, "_flash_qla_prepared_varlen", None)
+    if prepared is not None and prepared.chunk_size == chunk_size:
+        return prepared.chunk_offsets, prepared.total_chunks, prepared.chunk_counts
+    return _fallback_prepare_chunk_offsets(cu_seqlens, chunk_size)
+
+
 def prepare_chunk_offsets(
     cu_seqlens: torch.Tensor, chunk_size: int,
 ) -> tuple[torch.Tensor, int]:
-    prepared = getattr(cu_seqlens, "_flash_qla_prepared_varlen", None)
-    if prepared is not None and prepared.chunk_size == chunk_size:
-        return prepared.chunk_offsets, prepared.total_chunks
-    return _fallback_prepare_chunk_offsets(cu_seqlens, chunk_size)
+    offsets, total, _ = prepare_chunk_layout(cu_seqlens, chunk_size)
+    return offsets, total

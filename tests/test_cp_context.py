@@ -271,6 +271,19 @@ def test_prepared_auto_cp_uses_host_lengths(tokens):
 
 
 @pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("heads,bounds", [
+    (24, [0, 4096]), (12, [0, 4096, 8192]),  # one DV128 wave
+    (16, [0, 192, 8192]), (12, [0, 2048, 3584]),  # unequal partition lengths
+    (24, [0, 1024]), (16, [0, 6144, 7168, 8192]),  # short and unbalanced packs
+])
+def test_m890p_avoids_redundant_intra_cp(heads, bounds):
+    cu = torch.tensor(bounds, dtype=torch.int32, device=DEV)
+    ctx = build_cp_context(cu, enable_inter=False, num_v_heads=heads, is_train=False)
+    assert not ctx.is_intra
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
 def test_auto_cp_decision(varlen):
     """Auto intra-CP splits small-H long training sequences, skips large-H short
