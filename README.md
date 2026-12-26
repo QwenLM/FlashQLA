@@ -79,8 +79,26 @@ o, final_state = chunk_gated_delta_rule(
     output_final_state=True,
     cu_seqlens=cu_seqlens,         # optional, for variable-length sequences
     cp_context=cp_context,         # optional, explicit inter/intra-card CP layout
+    disable_recompute=False,       # optional on M890P
 )
 ```
+
+On M890P, `disable_recompute=True` saves the chunk input states (`h`) and
+corrected values (`v_new`) for backward. BF16 differentiates the triangular solve
+directly. FP16 applies beta before storing the gradient to avoid overflow.
+Neither path saves the WY matrix `w`. This trades activation memory for less
+computation and can change gradient rounding.
+Pass the same option to `warmup` to precompile both directions.
+
+By default, backward recomputes `h` and `v_new` even without activation
+checkpointing. You can set `disable_recompute`, `enable_fwd_cp_cache`, and
+outer checkpointing independently. The autograd API skips the saves when
+gradients are disabled.
+
+For reentrant checkpointing, pass `is_train=True` to keep the same AutoCP policy
+during replay. On non-PPU backends this also makes `disable_recompute=True`
+raise on the first forward. Without an explicit training flag, the no-grad
+forward follows the inference path and the error occurs on replay.
 
 ### Low-level API
 
@@ -93,7 +111,7 @@ from flash_qla import chunk_gated_delta_rule_fwd, chunk_gated_delta_rule_bwd
 # Forward
 g, A, o, h, final_state, cp_cache = chunk_gated_delta_rule_fwd(
     q, k, v, g, beta, scale=scale, initial_state=h0, cu_seqlens=cu_seqlens,
-    cp_context=cp_context,
+    cp_context=cp_context, is_train=True,
 )
 
 # Backward
@@ -102,6 +120,12 @@ dq, dk, dv, db, dg, dh0 = chunk_gated_delta_rule_bwd(
     cu_seqlens=cu_seqlens, cp_cache=cp_cache, cp_context=cp_context,
 )
 ```
+
+On M890P, passing `disable_recompute=True` to the standalone forward fills
+`h` and appends `v_new` as a seventh result, even under `torch.no_grad()`.
+Pass `h=h, v_new=v_new` together to the standalone backward, using the same
+partition and state layout in both calls. When `h` is saved this way, the CP
+cache omits the partition initial states and retains the gradient correction data.
 
 ## Tests
 
@@ -146,6 +170,12 @@ pip install flash_linear_attention==0.5.0 flashinfer-python==0.6.13
 
 python benchmark/bench_gated_delta_rule.py
 ```
+
+On M890P, add `--disable-recompute` to include the cache writes in the training
+forward. This mode skips the FlashInfer and FLA comparisons. The backward
+table reports both the isolated backward and a directly timed `QLA [fwd+bwd]`
+step. Compare that last column with and without the flag. In the multi-GPU
+benchmark the flag applies to the `qla_inter` and `qla_dual` training columns.
 
 ### Multi-GPU Context Parallelism
 

@@ -20,7 +20,7 @@ from flash_qla import (
     chunk_gated_delta_rule_bwd as qla_bwd,
 )
 from flash_qla.ops.gated_delta_rule.chunk import build_cp_context
-from flash_qla.utils import l2norm
+from flash_qla.utils import is_ppu, l2norm
 
 try:
     from fla.ops.gated_delta_rule.chunk import (
@@ -266,6 +266,7 @@ def bench_fwd(
     auto_cp: bool = True,
     backend: str = "event",
     swa_ratio: float = 0.75,
+    disable_recompute: bool = False,
 ) -> Tuple[float, float, float]:
     """
     Run Forward Pass Benchmark.
@@ -283,7 +284,7 @@ def bench_fwd(
     cp_context = build_cp_context(
         cu_seqlens,
         enable_inter=False, enable_intra=auto_cp,
-        num_v_heads=h_v, is_train=False,
+        num_v_heads=h_v, is_train=disable_recompute,
     )
 
     def call_qla_fwd():
@@ -296,9 +297,10 @@ def bench_fwd(
             scale=scale,
             initial_state=h0,
             output_final_state=True,
-            output_h=False,
             cu_seqlens=cu_seqlens,
             cp_context=cp_context,
+            enable_fwd_cp_cache=disable_recompute,
+            disable_recompute=disable_recompute,
         )
 
     try:
@@ -309,7 +311,8 @@ def bench_fwd(
         cleanup_cuda()
         results["flash_qla"] = float("nan")
 
-    if HAS_FI:
+    # Reference backends use their default recomputation policy.
+    if HAS_FI and not disable_recompute:
 
         def call_fi_fwd():
             fi_fwd(
@@ -334,7 +337,7 @@ def bench_fwd(
     else:
         results["fi"] = float("nan")
 
-    if HAS_FLA:
+    if HAS_FLA and not disable_recompute:
         def call_fla_fwd():
             fla_fwd(
                 q,
@@ -380,83 +383,55 @@ def bench_bwd(
     auto_cp: bool = True,
     backend: str = "event",
     swa_ratio: float = 0.75,
-) -> Tuple[float, float]:
-    """
-    Run Backward Pass Benchmark.
-    Returns: (qla_mean_ms, fla_mean_ms)
-    """
+    disable_recompute: bool = False,
+) -> Tuple[float, float, float]:
+    """Return QLA backward, FLA backward and QLA forward + backward times in ms."""
     cleanup_cuda()
 
     data = prepare_tensors(seqlens, h_qk, h_v, head_dim, swa_ratio=swa_ratio)
     if data is None:
-        return float("nan"), float("nan")
+        return float("nan"), float("nan"), float("nan")
 
     q, k, v, g, beta = data["q"], data["k"], data["v"], data["g"], data["beta"]
     h0, scale, cu_seqlens = data["h0"], data["scale"], data["cu_seqlens"]
     do, dht = data["do"], data["dht"]
-
-    g_cumsum = None
-    A = None
-    cp_cache = None
 
     cp_context = build_cp_context(
         cu_seqlens,
         enable_inter=False, enable_intra=auto_cp,
         num_v_heads=h_v, is_train=True,
     )
-    try:
-        result = qla_fwd(
-            q,
-            k,
-            v,
-            g,
-            beta,
-            scale=scale,
-            initial_state=h0,
-            output_final_state=True,
-            output_h=False,
-            cu_seqlens=cu_seqlens,
-            cp_context=cp_context,
-            enable_fwd_cp_cache=True,
+
+    def call_qla_fwd():
+        return qla_fwd(
+            q, k, v, g, beta, scale=scale, initial_state=h0, output_final_state=True,
+            cu_seqlens=cu_seqlens, cp_context=cp_context, enable_fwd_cp_cache=True,
+            disable_recompute=disable_recompute,
         )
-        if isinstance(result, tuple) and len(result) >= 2:
-            g_cumsum, A = result[0], result[1]
-            cp_cache = result[5] if len(result) > 5 else None
-        else:
-            raise RuntimeError("FlashQLA FWD did not return expected intermediates")
-    except RuntimeError as e:
-        print(f"[FWD Error] Failed at seqlens={seqlens}, heads={h_qk}. Error: {e}")
-        cleanup_cuda()
-        return float("nan"), float("nan")
 
-    results = {}
-
-    def call_qla_bwd():
+    def call_qla_bwd(result):
+        g_cumsum, A, _, h, _, cp_cache = result[:6]
         return qla_bwd(
-            q,
-            k,
-            v,
-            g_cumsum,
-            beta,
-            A,
-            do,
-            dht,
-            scale=scale,
-            initial_state=h0,
-            cu_seqlens=cu_seqlens,
-            cp_context=cp_context,
-            cp_cache=cp_cache,
+            q, k, v, g_cumsum, beta, A, do, dht, scale=scale, initial_state=h0,
+            cu_seqlens=cu_seqlens, cp_context=cp_context, cp_cache=cp_cache,
+            h=h, v_new=result[6] if disable_recompute else None,
         )
 
+    timings = dict(warmup=warmup, rep=repeats, backend=backend)
+    results = {}
     try:
-        mean = tilelang.profiler.do_bench(call_qla_bwd, warmup=warmup, rep=repeats, backend=backend)
-        results["flash_qla"] = mean
+        # Include the cost of saving states and values in a complete training step.
+        results["step"] = tilelang.profiler.do_bench(lambda: call_qla_bwd(call_qla_fwd()), **timings)
+        result = call_qla_fwd()
+        results["flash_qla"] = tilelang.profiler.do_bench(lambda: call_qla_bwd(result), **timings)
     except RuntimeError as e:
-        print(f"\n[WARN] FlashQLA Bwd failed: {e}")
+        print(f"\n[WARN] FlashQLA training failed: {e}")
         cleanup_cuda()
-        results["flash_qla"] = float("nan")
+        return float("nan"), float("nan"), float("nan")
 
-    if HAS_FLA:
+    if HAS_FLA and not disable_recompute:
+        g_cumsum, A = result[:2]
+
         def call_fla_bwd():
             return fla_bwd(q, k, v, g_cumsum, beta, A, scale, h0, do, dht, cu_seqlens=cu_seqlens)
 
@@ -470,7 +445,7 @@ def bench_bwd(
     else:
         results["fla"] = float("nan")
 
-    return results.get("flash_qla", float("nan")), results.get("fla", float("nan"))
+    return results["flash_qla"], results["fla"], results["step"]
 
 
 FWD_HDR = (
@@ -481,7 +456,7 @@ FWD_HDR = (
 
 BWD_HDR = (
     f"{'Model Config':<14} {'SeqLen':<12} {'h_qk':>4} {'h_v':>4} {'#seq':>4}    "
-    f"{'flash_qla [bwd]':>10}  {'FLA [bwd]':>10}   {'Speedup':>8}"
+    f"{'QLA [bwd]':>10}  {'FLA [bwd]':>10}   {'Speedup':>8}  {'QLA [fwd+bwd]':>13}"
 )
 
 
@@ -505,6 +480,8 @@ def main():
     parser.add_argument("--skip-fi", action="store_true")
     parser.add_argument("--skip-fla", action="store_true")
     parser.add_argument("--no-cp", action="store_true", help="Disable chunk parallel")
+    parser.add_argument("--disable-recompute", action="store_true",
+                        help="Benchmark FlashQLA training with cached H and V_new on M890P")
     parser.add_argument("--swa-ratio", type=float, default=0.75,
                         help="Fraction of v heads with a decaying g; the rest get g=0 "
                              "(full-history). 0 = every head full-history, which is the "
@@ -517,6 +494,9 @@ def main():
         print("CUDA not available.")
         return
 
+    if args.disable_recompute and not is_ppu():
+        parser.error("--disable-recompute requires the PPU backend")
+
     global HAS_FI, HAS_FLA
     if args.skip_fi:
         HAS_FI = False
@@ -527,6 +507,9 @@ def main():
     print(f"GPU: {gpu_name}")
     print("Models: Qwen3.8 (Max, 27B) + Qwen3.5 (397B, 35B, 9B, 4B, 2B, 0.8B), d=128")
     print(f"Config: Warmup={args.warmup}, Repeats={args.repeats}, Backend={args.backend}")
+    print(f"FlashQLA disable_recompute={args.disable_recompute}")
+    if args.disable_recompute:
+        print("Skipping FlashInfer and FLA comparisons for cached training.")
 
     libs = get_lib_versions()
     print("Library Versions:")
@@ -537,7 +520,7 @@ def main():
 
     # Forward
     if args.mode in ("fwd", "all"):
-        print("\n>>> FORWARD BENCHMARKS")
+        print("\n>>> CACHED TRAINING FORWARD" if args.disable_recompute else "\n>>> FORWARD BENCHMARKS")
         print(FWD_HDR)
         print("-" * len(FWD_HDR))
 
@@ -558,6 +541,7 @@ def main():
                         auto_cp=not args.no_cp,
                         backend=args.backend,
                         swa_ratio=args.swa_ratio,
+                        disable_recompute=args.disable_recompute,
                     )
 
                     if math.isnan(qla_ms) and math.isnan(fla_ms):
@@ -585,7 +569,7 @@ def main():
     # Backward
     if args.mode in ("bwd", "all"):
         print("\n" + "=" * len(FWD_HDR))
-        print(f"\n>>> BACKWARD BENCHMARKS")
+        print("\n>>> BACKWARD AND TRAINING BENCHMARKS")
         print(BWD_HDR)
         print("-" * len(BWD_HDR))
 
@@ -597,7 +581,7 @@ def main():
 
             for sl_cfg in BWD_SEQLEN_CONFIGS:
                 try:
-                    qla_bwd_ms, fla_bwd_ms = bench_bwd(
+                    qla_bwd_ms, fla_bwd_ms, qla_step_ms = bench_bwd(
                         sl_cfg.seqlens,
                         cfg.h_qk,
                         cfg.h_v,
@@ -606,6 +590,7 @@ def main():
                         auto_cp=not args.no_cp,
                         backend=args.backend,
                         swa_ratio=args.swa_ratio,
+                        disable_recompute=args.disable_recompute,
                     )
 
                     if math.isnan(qla_bwd_ms) and math.isnan(fla_bwd_ms):
@@ -616,7 +601,7 @@ def main():
                     num_seqs = len(sl_cfg.seqlens)
                     print(
                         f"{cfg.label:<14} {sl_cfg.label:<12} {cfg.h_qk:>4} {cfg.h_v:>4} {num_seqs:>4}    "
-                        f"{fmt_time(qla_bwd_ms)}  {fmt_time(fla_bwd_ms)}   {speedup} ",
+                        f"{fmt_time(qla_bwd_ms)}  {fmt_time(fla_bwd_ms)}   {speedup}  {fmt_time(qla_step_ms):>13}",
                         flush=True,
                     )
                 except Exception as e:

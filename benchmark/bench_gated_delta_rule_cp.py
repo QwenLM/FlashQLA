@@ -39,7 +39,7 @@ from flash_qla.ops.gated_delta_rule.chunk.cp.comm import (
     pack_hm,
     unpack_hm,
 )
-from flash_qla.utils import l2norm
+from flash_qla.utils import is_ppu, l2norm
 
 try:
     import fla as _fla
@@ -338,7 +338,7 @@ def _leaves(d: dict) -> dict:
 # ---------------------------------------------------------------------------
 # End-to-end calls
 # ---------------------------------------------------------------------------
-def call_e2e(name: str, d: dict, ctx, scale: float):
+def call_e2e(name: str, d: dict, ctx, scale: float, disable_recompute: bool = False):
     if name == "fla_kcp":
         # FLA's KCP rejects initial_state / output_final_state.
         return fla_kcp_fn(d["q"], d["k"], d["v"], d["g"], d["beta"],
@@ -347,7 +347,8 @@ def call_e2e(name: str, d: dict, ctx, scale: float):
         fwd = naive_fwd(d, ctx, scale)
         return fwd.o, None
     return qla(d["q"], d["k"], d["v"], d["g"], d["beta"],
-               scale=scale, output_final_state=False, cp_context=ctx)
+               scale=scale, output_final_state=False, cp_context=ctx,
+               disable_recompute=disable_recompute)
 
 
 def make_infer_call(name: str, d: dict, ctx, scale: float) -> Callable:
@@ -357,7 +358,8 @@ def make_infer_call(name: str, d: dict, ctx, scale: float) -> Callable:
     return lambda: call_e2e(name, d, ctx, scale)
 
 
-def make_train_call(name: str, d: dict, ctx, scale: float) -> Optional[Callable]:
+def make_train_call(name: str, d: dict, ctx, scale: float,
+                    disable_recompute: bool = False) -> Optional[Callable]:
     """A single fwd+bwd step -- the training path.
 
     fla_kcp's bwd runs for symmetric heads but has no train column under GQA: FLA's
@@ -373,7 +375,7 @@ def make_train_call(name: str, d: dict, ctx, scale: float) -> Optional[Callable]
 
     def step():
         leaves = _leaves(d)
-        o, _ = call_e2e(name, leaves, ctx, scale)
+        o, _ = call_e2e(name, leaves, ctx, scale, disable_recompute)
         o.sum().backward()
     return step
 
@@ -407,7 +409,7 @@ def time_call(fn: Optional[Callable], warmup: int, repeats: int, backend: str) -
 def bench_config(cu_seqlens: List[int], h_qk: int, h_v: int, *, rank: int,
                  world_size: int, directions: Tuple[str, ...], warmup: int,
                  repeats: int, backend: str, swa_ratio: float, seed: int,
-                 is_train: bool) -> Dict[str, Dict[str, float]]:
+                 is_train: bool, disable_recompute: bool = False) -> Dict[str, Dict[str, float]]:
     """Returns {variant: {"infer": ms, "train": ms, "tokens": n}} (worst-rank ms), timing
     only the requested ``directions``."""
     cleanup_cuda()
@@ -432,7 +434,7 @@ def bench_config(cu_seqlens: List[int], h_qk: int, h_v: int, *, rank: int,
             rec["infer"] = time_call(make_infer_call(name, d, ctx, scale),
                                      warmup, repeats, backend)
         if "train" in directions:
-            rec["train"] = time_call(make_train_call(name, d, ctx, scale),
+            rec["train"] = time_call(make_train_call(name, d, ctx, scale, disable_recompute),
                                      warmup, repeats, backend)
         out[name] = rec
     return out
@@ -518,6 +520,8 @@ def main():
         description="CP benchmark: fla_kcp / qla_inter / naive vs fused qla_dual")
     parser.add_argument("--mode", choices=["infer", "train"], default="train",
                         help="infer = forward only; train = forward + backward")
+    parser.add_argument("--disable-recompute", action="store_true",
+                        help="Cache H and V_new in qla_inter and qla_dual training on M890P")
     parser.add_argument("--warmup", type=int, default=25,
                         help="fixed warmup iterations per timed step (same on every rank)")
     parser.add_argument("--repeats", type=int, default=100,
@@ -531,6 +535,10 @@ def main():
     # train adds the fwd+bwd (train) table on top of infer, and drives the intra decision's
     # cost regime.
     is_train = args.mode == "train"
+    if args.disable_recompute and not is_train:
+        parser.error("--disable-recompute requires --mode train")
+    if args.disable_recompute and not is_ppu():
+        parser.error("--disable-recompute requires the PPU backend")
 
     if int(os.environ.get("WORLD_SIZE", "1")) < 2:
         print("CP benchmark needs world_size >= 2 -- launch with "
@@ -549,6 +557,7 @@ def main():
               f"torch: {torch.__version__}   |   chunk_size: {CHUNK_SIZE}")
         print(f"Config: warmup={args.warmup} repeats={args.repeats} "
               f"backend={args.backend} mode={args.mode}")
+        print(f"FlashQLA training disable_recompute={args.disable_recompute}")
         print("=" * 120)
 
     models = MODEL_CONFIGS
@@ -577,6 +586,7 @@ def main():
                     world_size=world_size, directions=(direction,),
                     warmup=args.warmup, repeats=args.repeats, backend=args.backend,
                     swa_ratio=args.swa_ratio, seed=args.seed, is_train=is_train,
+                    disable_recompute=args.disable_recompute,
                 )
                 if rank == 0:
                     print_row(model, sl, res, direction)

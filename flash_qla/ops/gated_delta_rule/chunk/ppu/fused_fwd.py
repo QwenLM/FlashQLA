@@ -46,6 +46,7 @@ def tilelang_fused_chunk_gdr_fwd(
     state_v_first,
     block_DV=128,
     enable_aiu=False,
+    store_v_new=False,
 ):
     assert enable_aiu, "PPU fwd intrinsic path requires AIU copy (arch >= ppu0015)"
     assert qkva_dtype in (torch.float16, torch.bfloat16), "intrinsic path requires fp16/bf16"
@@ -167,6 +168,7 @@ def tilelang_fused_chunk_gdr_fwd(
         o: T.Tensor(o_shape, dtype=o_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
         ht: T.Tensor(ht_shape, dtype=ht_dtype),
+        v_new: T.Tensor(v_shape, dtype=qkva_dtype),
     ):
         with T.Kernel(T.ceildiv(DV, block_DV) * batch_size * H, threads=512) as (bbhv,):
             bbh, bv = bbhv // T.ceildiv(DV, block_DV), bbhv % T.ceildiv(DV, block_DV)
@@ -561,6 +563,14 @@ def tilelang_fused_chunk_gdr_fwd(
                     emitter_op.ldmatrix_b(op_rhs_regs, vd_shared, ki)
                     emitter_op.mma(op_lhs_regs, op_rhs_regs, o_fragment, ki)
                 T.copy(o_fragment, o_shared)
+                if store_v_new:
+                    # Backward needs the corrected values before the state-update decay.
+                    if right <= seq_end_idx:
+                        T.copy(vd_shared, v_new[batch_idx, left:right, bh, DV_start:DV_end])
+                    else:
+                        for j_s, j_v in T.Parallel(block_S, block_DV):
+                            if left + j_s < seq_end_idx:
+                                v_new[batch_idx, left + j_s, bh, DV_start + j_v] = vd_shared[j_s, j_v]
 
                 for j_s, j_v in T.Parallel(block_S, block_DV):
                     v_fragment[j_s, j_v] *= g_rev_exp_shared[j_s]
@@ -655,6 +665,8 @@ def tilelang_fused_chunk_gdr_fwd(
                                     bh,
                                     DV_start + j_v,
                                 ] = 0
+                                if store_v_new:
+                                    v_new[batch_idx, seq_end_idx + i_p * block_S + j_s, bh, DV_start + j_v] = 0
 
     return tilelang_fused_chunk_gdr_fwd_kernel.with_attr(
         "tilelang_pass_configs", {"tl.disable_aiu_lower": False}
@@ -678,6 +690,7 @@ def fused_gdr_fwd(
     raw_cu_seqlens: torch.LongTensor | None = None,
     chunk_size: int = 64,
     state_v_first: bool = False,
+    v_new: torch.Tensor | None = None,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -776,6 +789,7 @@ def fused_gdr_fwd(
         use_initial_state=use_initial_state,
         store_final_state=output_final_state,
         store_h=output_h,
+        store_v_new=v_new is not None,
         store_o=output_o,
         is_varlen=is_varlen,
         is_cp=is_cp,
@@ -799,6 +813,7 @@ def fused_gdr_fwd(
         o,
         h,
         final_state,
+        v_new if v_new is not None else v,
     )
 
     if not output_final_state:

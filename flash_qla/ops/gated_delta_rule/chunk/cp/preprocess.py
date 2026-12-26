@@ -17,6 +17,7 @@ class CPCache:
     m_first: torch.Tensor | None = None       # per-seq first-seq M, for the bwd inter gather (is_inter)
     fallback_bwd: torch.Tensor | None = None      # pure-intra bwd fallback mask
     num_warmup_bwd: torch.Tensor | None = None    # pure-intra bwd warmup counts
+    requires_h: bool = False    # h0 may also be None on the first inter rank without a seed
 
 
 def _assert_inter_intra_supported(is_inter, is_intra, aggregate_card_state):
@@ -416,6 +417,7 @@ def cp_preprocess_bwd(
     initial_state: torch.Tensor | None,
     state_v_first: bool,
     cp_cache,
+    need_h0: bool = True,
 ):
     from flash_qla.ops.gated_delta_rule.chunk import (
         compute_version, fused_gdr_h, fused_gdr_dh, correct_initial_states, correct_terminal_states,
@@ -494,10 +496,11 @@ def cp_preprocess_bwd(
             # it against this pass's. A mismatch reads past the end of h0 / mt (tilelang
             # does no bounds checking), so drop the stale cache and rebuild.
             n_part = cp_cu.numel() - 1
-            if cp_cache.h0.shape[0] != n_part or cp_cache.mt.shape[0] != n_part:
+            h0_rows = cp_cache.h0.shape[0] if cp_cache.h0 is not None else None
+            if (need_h0 and h0_rows != n_part) or cp_cache.mt.shape[0] != n_part:
                 warnings.warn(
                     "forward CP cache does not match the backward partitioning "
-                    f"(h0 {cp_cache.h0.shape[0]} rows, mt {cp_cache.mt.shape[0]}, "
+                    f"(h0 {h0_rows} rows, mt {cp_cache.mt.shape[0]}, "
                     f"pass has {n_part} CP partitions); ignoring the cache and "
                     "recomputing.",
                     RuntimeWarning, stacklevel=2,
@@ -507,7 +510,7 @@ def cp_preprocess_bwd(
             cp_h0, mt = cp_cache.h0, cp_cache.mt
             num_warmup, fallback = cp_cache.num_warmup_bwd, cp_cache.fallback_bwd
         else:
-            # pure intra, uncached -> recompute fwd h0/mt + bwd warmup.
+            # The reverse scan still needs mt even when the main backward has h.
             num_warmup_h, num_warmup, fallback_fwd, fallback = get_warmup_chunks_bidi(
                 g=g, cu_seqlens=cp_cu, ht_mask_fwd=cp_context.ht_mask,
                 ht_mask_bwd=cp_context.ht_mask_bwd, chunk_size=chunk_size,
@@ -517,10 +520,12 @@ def cp_preprocess_bwd(
                 output_final_state=True, output_h=False, cu_seqlens=cp_cu,
                 num_warmup_chunks=num_warmup_h, state_v_first=state_v_first,
             )
-            cp_h0 = correct_initial_states(
-                raw_h0=initial_state, ht_buffer=ht_b, mt_buffer=mt,
-                fallback_mask=fallback_fwd, seq_map_r2c=seq_map_r2c, state_v_first=state_v_first,
-            )
+            cp_h0 = None
+            if need_h0:
+                cp_h0 = correct_initial_states(
+                    raw_h0=initial_state, ht_buffer=ht_b, mt_buffer=mt,
+                    fallback_mask=fallback_fwd, seq_map_r2c=seq_map_r2c, state_v_first=state_v_first,
+                )
         _, dh = fused_gdr_dh(
             q=q, k=k, a=a, g=g, b=beta, do=do, dht=None,
             output_dh0=True, output_dh=False, scale=scale, cu_seqlens=cp_cu,

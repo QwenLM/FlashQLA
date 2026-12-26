@@ -128,7 +128,7 @@ def _reference(q, k, v, g, beta, h0_ref, cu_g, scale, use_dht):
     return dict(o=o_r, s=s_r, dq=dq, dk=dk, dv=dv, db=db, dg=dg, dh0=dh0)
 
 
-def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group):
+def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group, disable_recompute):
     cu_list, _, Hk, Hv, g_scale, use_h0, use_dht, long_memory = cfg
     T = cu_list[-1]
 
@@ -160,6 +160,7 @@ def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, gr
         leaves["q"], leaves["k"], leaves["v"], leaves["g"], leaves["beta"],
         scale=scale, initial_state=h0_leaf, output_final_state=True,
         cu_seqlens=None, state_v_first=state_v_first, cp_context=ctx,
+        disable_recompute=disable_recompute,
     )
     loss = o.float().sum()
     if use_dht and final_state is not None:
@@ -193,10 +194,10 @@ def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, gr
                 assert_relative(_fix(h0_leaf.grad[si]), ref["dh0"][gs], f"{tag} dh0[{gs}]")
 
 
-def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port):
+def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port, disable_recompute=False):
     try:
         group = _init_distributed(rank, world_size, port)
-        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group)
+        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group, disable_recompute)
     finally:
         _cleanup_distributed()
 
@@ -224,3 +225,14 @@ def test_cp(cu_list, world_size, num_k_heads, num_v_heads, g_scale, use_h0, use_
         join=True,
         start_method="spawn",
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.needs_bwd
+@pytest.mark.multigpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("enable_intra", MODES)
+def test_cp_disable_recompute(enable_intra):
+    cfg = ([0, 4096], 2, 8, 16, 1 / 16, True, True, False)
+    mp.spawn(_cp_worker, args=(2, enable_intra, cfg, torch.bfloat16, False, _free_port(), True), nprocs=2)
