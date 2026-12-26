@@ -17,7 +17,7 @@ def tilelang_prepare_dh(
     H, Hg, DK, DV, chunk_size, scale, accum_dtype, qkva_dtype,
     g_dtype, b_dtype, dht_dtype, dh_dtype, o_dtype, seqlen_dtype,
     use_dht, store_dh0, store_dh, is_varlen, is_cp, state_v_first,
-    enable_aiu: bool = False,
+    enable_aiu: bool = False, full_chunks: bool = False,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -91,7 +91,19 @@ def tilelang_prepare_dh(
                 chunk_idx = num_iters - 1 - i_s
                 left = seq_start + chunk_idx * block_S
                 right = left + block_S
-                if right <= seq_end:
+                if full_chunks and enable_aiu:
+                    # Commit the four independent input tiles together. The gate
+                    # loads and dh staging do not depend on any of them.
+                    T.copy(q[batch_idx, left:right, bhg, :], q_shared,
+                           prefer_instruction="aiu", annotations={"no_implicit_async_commit_wait": 1})
+                    T.copy(k[batch_idx, left:right, bhg, :], k_shared,
+                           prefer_instruction="aiu", annotations={"no_implicit_async_commit_wait": 1})
+                    T.copy(a[batch_idx, left:right, bh, :], a_shared,
+                           prefer_instruction="aiu", annotations={"no_implicit_async_commit_wait": 1})
+                    T.copy(do[batch_idx, left:right, bh, :], do_shared,
+                           prefer_instruction="aiu", annotations={"no_implicit_async_commit_wait": 1})
+                    T.ptx_commit_group()
+                elif right <= seq_end:
                     T.copy(q[batch_idx, left:right, bhg, :], q_shared)
                     T.copy(k[batch_idx, left:right, bhg, :], k_shared)
                     T.copy(a[batch_idx, left:right, bh, :], a_shared)
@@ -113,13 +125,19 @@ def tilelang_prepare_dh(
                             left + j_s < seq_end, do[batch_idx, left + j_s, bh, j_v], 0,
                         )
                 for j_s in T.Parallel(block_S):
-                    g_shared[j_s] = T.exp2(
-                        g[batch_idx, T.min(left + j_s, seq_end - 1), bh] * 1.442695,
-                    )
-                    b_shared[j_s] = T.if_then_else(
-                        left + j_s < seq_end, b[batch_idx, left + j_s, bh], 0,
-                    )
+                    if full_chunks:
+                        g_shared[j_s] = T.exp2(g[batch_idx, left + j_s, bh] * 1.442695)
+                        b_shared[j_s] = b[batch_idx, left + j_s, bh]
+                    else:
+                        g_shared[j_s] = T.exp2(
+                            g[batch_idx, T.min(left + j_s, seq_end - 1), bh] * 1.442695,
+                        )
+                        b_shared[j_s] = T.if_then_else(
+                            left + j_s < seq_end, b[batch_idx, left + j_s, bh], 0,
+                        )
                 T.copy(dh_fragment, dh_shared)
+                if full_chunks and enable_aiu:
+                    T.ptx_wait_group(0)
                 T.sync_threads()
                 if store_dh:
                     T.copy(dh_shared, dh[batch_idx, chunk_start + chunk_idx, bh, :, :])
@@ -141,6 +159,8 @@ def tilelang_prepare_dh(
                 T.gemm(p_shared, x_shared, r_fragment, clear_accum=False)
                 for j_s, j_k in T.Parallel(block_S, DK):
                     r_fragment[j_s, j_k] *= scale * g_shared[j_s]
+                if full_chunks and enable_aiu:
+                    T.sync_threads()
                 T.copy(r_fragment, q_shared)
                 g_last[0] = g_shared[block_S - 1]
                 if state_v_first:
@@ -177,6 +197,7 @@ def fused_gdr_dh(
     output_dh0: bool = True, output_dh: bool = True, scale: float | None = None,
     cu_seqlens: torch.Tensor | None = None,
     num_warmup_chunks: torch.Tensor | None = None, state_v_first: bool = False,
+    full_chunks: bool = False,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     H, V = do.shape[-2:]
@@ -220,7 +241,7 @@ def fused_gdr_dh(
         o_dtype=do.dtype, seqlen_dtype=cu_seqlens.dtype, use_dht=use_dht,
         store_dh0=output_dh0, store_dh=output_dh, is_varlen=is_varlen,
         is_cp=is_cp, state_v_first=state_v_first,
-        enable_aiu=should_enable_aiu(tilelang_prepare_dh),
+        enable_aiu=should_enable_aiu(tilelang_prepare_dh), full_chunks=full_chunks,
     )
     compiled(q, k, a, g, b, do, dht, cu_seqlens, chunk_offsets, num_warmup_chunks, dh, dh0)
     return dh if output_dh else None, dh0 if output_dh0 else None
