@@ -34,6 +34,23 @@ def _assert_inter_intra_supported(is_inter, is_intra, aggregate_card_state):
 # shared inter correction: gather this card's boundary (h, M) with its neighbours and
 # correct it into a per-seq card state (fwd) / terminal grad (bwd).
 # ---------------------------------------------------------------------------
+def _ppu_boundary(peers, h, m, state_v_first, reverse):
+    """Use the packed scan only for the M890P FP32 K-major layout."""
+    from flash_qla.ops.gated_delta_rule.chunk import compute_version
+
+    if (compute_version != "8.9" or state_v_first or not len(peers)
+            or h.dtype != torch.float32 or m.dtype != torch.float32
+            or h.shape != m.shape or h.shape[1:] != (128, 128)):
+        return None
+    try:
+        from ..ppu.boundary import scan_boundary
+    except ModuleNotFoundError as exc:
+        if exc.name != "triton":
+            raise
+        return None
+    return scan_boundary(peers, h.shape[0], reverse)
+
+
 def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
     """Gather per-seq (h, M) over the ``pre`` cards sharing this card's first local
     sequence and correct it; returns the per-seq card_h0 with seq[0] corrected (seq[1:]
@@ -52,7 +69,9 @@ def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
     else:
         hm = pack_hm(h_seq[-1], m_seq[-1])
         ag_hm, _ = all_gather_into_tensor(hm, group=cp_context.group)
-        h_buf, m_buf = unpack_hm(ag_hm[rank - pre: rank + 1], h_seq[-1], m_seq[-1])
+        boundary_h0 = _ppu_boundary(
+            ag_hm[rank - pre:rank], h_seq[-1], m_seq[-1], state_v_first, False,
+        )
 
     if cp_context.is_first_rank:
         return initial_state
@@ -65,7 +84,8 @@ def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
             None, h_buf, m_buf, None, seq_map, state_v_first=state_v_first,
             h_slot=h_slot, m_slot=m_slot, out_slot=out_slot,
         )
-    else:
+    elif boundary_h0 is None:
+        h_buf, m_buf = unpack_hm(ag_hm[rank - pre: rank + 1], h_seq[-1], m_seq[-1])
         seq_map, fb_mask = cp_context.get_fwd_scan_tensors(Hv)
         cp_h0_all = correct_initial_states(
             raw_h0=None, ht_buffer=h_buf, mt_buffer=m_buf,
@@ -100,7 +120,9 @@ def _inter_correct_bwd(dh_seq, m_first, dht, cp_context, state_v_first):
     else:
         hm = pack_hm(dh_seq[0], m_first)
         ag_hm, _ = all_gather_into_tensor(hm, group=cp_context.group)
-        dh_buf, m_buf = unpack_hm(ag_hm[rank: rank + 1 + post], dh_seq[0], m_first)
+        boundary_dht = _ppu_boundary(
+            ag_hm[rank + 1:rank + 1 + post], dh_seq[0], m_first, state_v_first, True,
+        )
 
     if dht is None and cp_context.is_last_rank:
         return None
@@ -118,7 +140,8 @@ def _inter_correct_bwd(dh_seq, m_first, dht, cp_context, state_v_first):
                 None, dh_buf, m_buf, None, seq_map, state_v_first=state_v_first,
                 h_slot=h_slot, m_slot=m_slot, out_slot=out_slot,
             )
-        else:
+        elif boundary_dht is None:
+            dh_buf, m_buf = unpack_hm(ag_hm[rank: rank + 1 + post], dh_seq[0], m_first)
             seq_map, fb_mask = cp_context.get_bwd_scan_tensors(Hv)
             boundary_dht = correct_terminal_states(
                 raw_dht=None, dht_buffer=dh_buf, mt_buffer=m_buf,
@@ -389,7 +412,7 @@ def cp_preprocess_bwd(
     cp_cache,
 ):
     from flash_qla.ops.gated_delta_rule.chunk import (
-        fused_gdr_h, fused_gdr_dh, correct_initial_states, correct_terminal_states,
+        compute_version, fused_gdr_h, fused_gdr_dh, correct_initial_states, correct_terminal_states,
         aggregate_card_state, get_warmup_chunks_bidi,
     )
 
@@ -504,10 +527,19 @@ def cp_preprocess_bwd(
         cp_h0 = cp_cache.h0
         num_warmup = torch.zeros((N, Hv), dtype=cu.dtype, device=k.device)
         num_warmup[0, :] = (cu_cpu[1] - cu_cpu[0] + chunk_size - 1) // chunk_size
+        # The host metadata proves that every input tile is complete.
+        ppu_kwargs = {}
+        if (
+            compute_version == "8.9" and not state_v_first
+            and q.shape[-1] == do.shape[-1] == 128 and chunk_size == 64
+            and cu_cpu == [0, q.shape[1]] and q.shape[1] % chunk_size == 0
+        ):
+            ppu_kwargs["full_chunks"] = True
         _, dh = fused_gdr_dh(
             q=q, k=k, a=a, g=g, b=beta, do=do, dht=dht,
             output_dh0=True, output_dh=False, scale=scale, cu_seqlens=cu,
             num_warmup_chunks=num_warmup, state_v_first=state_v_first,
+            **ppu_kwargs,
         )
 
     # --- Stage 2: inter correction ---
