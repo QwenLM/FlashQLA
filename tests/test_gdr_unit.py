@@ -32,6 +32,7 @@ CONFIGS = [
     # dense
     pytest.param(1, 4096, 4, 4, False, None, True, False, id="dense-H4"),
     pytest.param(1, 4096, 2, 8, False, None, True, False, id="dense-Hk2Hv8"),
+    pytest.param(2, 2049, 4, 12, False, None, True, False, id="dense-B2-Hk4Hv12", marks=pytest.mark.m890p),
     pytest.param(1, 4096, 4, 16, False, None, True, False, id="dense-Hk4Hv16"),
     # varlen: explicit segments, chunk-unaligned boundaries, sub-chunk, padding, GQA
     pytest.param(1, 128, 4, 4, True, [0, 47, 128], True, False, id="vl-subchunk"),

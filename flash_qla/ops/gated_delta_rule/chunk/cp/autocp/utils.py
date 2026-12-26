@@ -192,16 +192,11 @@ class StructFeatures:
     num_partitions: int   # CP partitions (== cp_batch_size)
     u: float              # G = H * num_partitions, total CTAs
     depth: dict           # kernel -> schedule depth under the launch it takes
+    shape: LaunchShape
 
     @property
     def enable_cp(self) -> bool:
         return self.num_partitions > self.num_raw
-
-    @property
-    def shape(self) -> LaunchShape:
-        return LaunchShape(
-            H=self.H, n_part=self.num_partitions, P=self.P, n_raw=self.num_raw,
-        )
 
 
 def warmup_from_gate_avg(avg_per_head, chunk: int,
@@ -253,7 +248,12 @@ def struct_features(chunks, S: int, H: int, P: int, warmup_per_head,
             bwd.append((0, copies))
 
     runs = {"fb": fb, "co": co, "prep": prep, "bwd": bwd}
-    shape = LaunchShape(H=H, n_part=n_part, P=P, n_raw=len(chunks))
+    # As in prepare_chunk_layout, H > P/4 and H * n_part <= P imply at most
+    # three partitions. Keep larger packs out of the PPU launch cache.
+    shape = LaunchShape(
+        H=H, n_part=n_part, P=P, n_raw=len(chunks),
+        fwd_runs=tuple(fb) if backend == "ppu" and n_part <= 3 else (),
+    )
     memo: dict[tuple[str, int], float] = {}
     depths: dict[str, float] = {}
     for kernel, family in KERNEL_FAMILY.items():
@@ -273,4 +273,5 @@ def struct_features(chunks, S: int, H: int, P: int, warmup_per_head,
         num_partitions=n_part,
         u=H * n_part,
         depth=depths,
+        shape=shape,
     )

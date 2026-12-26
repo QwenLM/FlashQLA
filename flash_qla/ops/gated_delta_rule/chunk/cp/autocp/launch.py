@@ -24,6 +24,7 @@ class LaunchShape:
     n_part: int
     P: int
     n_raw: int = 1
+    fwd_runs: tuple[tuple[int, int], ...] = ()
 
     @property
     def grid(self) -> int:
@@ -76,11 +77,38 @@ def _hopper_fwd_pick(shape: LaunchShape) -> int:
 
 _HOPPER_FWD = Rule((32, 64, 128), _hopper_fwd_pick)
 
-# PPU dropped the 32-wide tier: its intrinsic emitter needs warp_col_tiles >= 16.
+
+@functools.lru_cache(maxsize=128)
+def ppu_fwd_dv(H: int, n_part: int, P: int, runs: tuple[tuple[int, int], ...] = ()) -> int:
+    """Pick a forward tile from ordered (chunks, repetitions) runs."""
+    grid = H * n_part
+    default = 128 if grid >= int(FWD_TARGET_FRAC * P) else 64
+    # Only reconsider one DV128 wave that spills into a second wave at DV64.
+    # Smaller head groups benefit from the existing training partitions.
+    if 4 * H <= P or 2 * grid <= P or grid > P:
+        return default
+
+    depth128 = max((d for d, _ in runs), default=0)
+    # Keep short and long batches on the measured AutoCP policy. Bound the
+    # whole wave by the longest partition, including idle time in ragged packs.
+    if depth128 < 32 or depth128 * n_part > 256:
+        return default
+
+    from .utils import schedule_depth
+
+    # A small win near the crossover can change AutoCP's partition and
+    # increase end-to-end latency on M890P.
+    depth64 = schedule_depth(runs, 2 * H, P)
+    if depth64 >= 1.8 * depth128:
+        return 128
+    if depth64 <= 1.2 * depth128:
+        return 64
+    return default
+
+
 _PPU_FWD = Rule(
     (64, 128),
-    # ppu/fused_fwd.py:755-758
-    lambda shape: 128 if shape.grid >= int(FWD_TARGET_FRAC * shape.P) else 64,
+    lambda shape: ppu_fwd_dv(shape.H, shape.n_part, shape.P, shape.fwd_runs),
 )
 
 
