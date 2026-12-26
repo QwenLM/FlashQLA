@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-import warnings
 
 import torch
 
@@ -82,12 +81,12 @@ def _warm_main(cfg, rb, q, k, v, a, g, b, do, cu, h0, cp_seq_map=None, raw_cu=No
     if cfg.disable_recompute and cfg.enable_inter and cu is not None and h0 is None:
         # Pure inter CP supplies a corrected state on ranks that continue a document.
         seeds = (None, _h0(rb, cfg.H, cfg.K, cfg.V, cfg.state_v_first, cfg.device))
-    cached = {"v_new": torch.empty_like(v)} if cfg.disable_recompute else {}
+    v_new = torch.empty_like(v) if cfg.disable_recompute else None
     for seed in seeds:
         # Reentrant checkpoint runs the no-grad forward before the cached replay.
         fused_gdr_fwd(**fwd, initial_state=seed)
         if cfg.disable_recompute:
-            _, h, _ = fused_gdr_fwd(**fwd, initial_state=seed, output_h=True, **cached)
+            _, h, _ = fused_gdr_fwd(**fwd, initial_state=seed, output_h=True, v_new=v_new)
 
     # Only forward sweeps block_DV. Warm backward on the matching representative.
     if not cfg.training or rb != cfg.rb_rep:
@@ -103,15 +102,22 @@ def _warm_main(cfg, rb, q, k, v, a, g, b, do, cu, h0, cp_seq_map=None, raw_cu=No
         fused_gdr_bwd(
             q=q, k=k, v=v, a=a, g=g, b=b, do=do, dht=d, h=h, scale=cfg.scale,
             cu_seqlens=cu, chunk_size=cfg.chunk_size, state_v_first=cfg.state_v_first,
-            output_dh0=cfg.use_initial_state, **cached,
+            output_dh0=cfg.use_initial_state, v_new=v_new,
         )
+
+
+def _warm_batches(cfg, *, intra):
+    # SM120/121 use a fixed block_DV. Only the legacy non-CP sweep is unchanged.
+    if cfg.chunk_size == 32 and (cfg.disable_recompute or intra):
+        return (cfg.rb_rep,)
+    return cfg.rb_sweep
 
 
 def _warm_non_cp(cfg, is_varlen):
     from flash_qla.ops.gated_delta_rule.chunk import kkt_solve
 
     for S in cfg.S_list:
-        for rb in cfg.rb_sweep:
+        for rb in _warm_batches(cfg, intra=False):
             q, k, v, a, g, b, do, cu, h0 = _layout(cfg, rb, S, is_varlen)
             if rb == cfg.rb_rep:
                 kkt_solve(k=k, b=b, chunk_size=cfg.chunk_size, cu_seqlens=cu)
@@ -306,7 +312,7 @@ def _warm_cp(cfg):
     #     real_batch_size (partition count) and let the dispatcher pick+cache block_DV.
     if cfg.enable_intra:
         for S in cfg.S_list:
-            for rb in cfg.rb_sweep:
+            for rb in _warm_batches(cfg, intra=True):
                 q, k, v, a, g, b, do = io(rb, S)
                 cu, cp_seq_map, raw_cu, *_ = _cp_meta(rb, S, H, device, cfg.cu_seqlens_dtype)
                 cp_h0 = _h0(rb, H, K, V, svf, device)  # dummy; CP main fwd uis=True always
@@ -421,10 +427,10 @@ def warmup(
             compiles the inter+intra ``aggregate_card_state`` variants (where the
             architecture provides them).
         use_qk_l2norm_in_kernel: also warm the l2norm ``torch.compile`` helpers.
-        disable_recompute: compile the PPU training path that saves chunk states
+        disable_recompute: compile the training path that saves chunk states
             and corrected values, including the matching backward kernel.
     """
-    from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE, _require_cache_support
+    from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 
     assert dtype in (torch.bfloat16, torch.float16), (
         "FlashQLA only supports bfloat16 and float16."
@@ -446,8 +452,6 @@ def warmup(
     cfg.output_final_state = output_final_state
     cfg.training = training
     cfg.disable_recompute = training and disable_recompute
-    if cfg.disable_recompute:
-        _require_cache_support()
     cfg.is_varlen = is_varlen
     cfg.enable_intra, cfg.enable_inter = enable_intra, enable_inter
 
@@ -463,14 +467,7 @@ def warmup(
         # Inter CP uses the varlen main kernel even when non-CP inputs are dense.
         _warm_non_cp(cfg, True)
     if enable_intra or enable_inter:
-        if cfg.chunk_size != 64:
-            warnings.warn(
-                f"CP warmup skipped: the CP warmup-chunk kernels require chunk_size==64 "
-                f"but this architecture uses chunk_size={cfg.chunk_size}.",
-                RuntimeWarning, stacklevel=2,
-            )
-        else:
-            _warm_cp(cfg)
+        _warm_cp(cfg)
     _warm_aux(cfg)
     if use_qk_l2norm_in_kernel:
         _warm_l2norm(cfg)

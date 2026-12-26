@@ -50,11 +50,6 @@ from .cp import (
 from flash_qla.utils import input_guard
 
 
-def _require_cache_support():
-    if compute_version != "8.9":
-        raise NotImplementedError("disable_recompute requires the PPU backend")
-
-
 def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
                            force_intra_cp=False):
     """Interpret the raw input and build an intra-CP context via build_cp_context.
@@ -97,12 +92,10 @@ def chunk_gated_delta_rule_fwd(
     """Run a standalone GDN forward pass.
 
     By default, infer the AutoCP policy from the requested training caches.
-    On PPU, `disable_recompute=True` also returns the chunk states in `h` and
+    `disable_recompute=True` also returns the chunk states in `h` and
     appends the corrected values `v_new` to the usual six outputs. Pass both
     to backward with the same partition and state layout.
     """
-    if disable_recompute:
-        _require_cache_support()
     if is_train is None:
         is_train = bool(enable_fwd_cp_cache or disable_recompute)
 
@@ -150,7 +143,7 @@ def chunk_gated_delta_rule_fwd(
         cp_seq_map=cp_context.seq_map_c2r,
         raw_cu_seqlens=cp_context.cu_seqlens,
         state_v_first=state_v_first,
-        **({"v_new": v_new} if disable_recompute else {}),
+        v_new=v_new,
     )
     if disable_recompute:
         if cp_cache is not None:
@@ -197,7 +190,6 @@ def chunk_gated_delta_rule_bwd(
     if h is not None or v_new is not None or (cp_cache is not None and cp_cache.requires_h):
         if h is None or v_new is None:
             raise ValueError("Pass both h and v_new from a forward with disable_recompute=True")
-        _require_cache_support()
         if v_new.shape != v.shape or v_new.dtype != v.dtype or v_new.device != v.device:
             raise ValueError("v_new must match the shape, dtype and device of v")
         # Kernel offsets come from the partition, independently of h's storage.
@@ -232,7 +224,7 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
         # Zigzag lacks the per-segment to per-document dh0 reduction.
         output_dh0=initial_state is not None and not cp_context.is_zigzag,
-        **({"v_new": v_new} if v_new is not None else {}),
+        v_new=v_new,
     )
 
     # CP dh0 post-process: intra remaps per-chunk dh0 back to per-raw-seq; inter zeroes
@@ -447,11 +439,10 @@ def chunk_gated_delta_rule(
             module so the no-grad forward and replay use the same policy.
             Explicit or precomputed CP contexts keep their partitions.
         disable_recompute (bool):
-            On PPU, save chunk input states and corrected values for backward.
-            This trades activation memory for less computation and can change
-            gradient rounding. Independent of `enable_fwd_cp_cache`. Inference
-            skips the saves. On other backends, training (including an explicit
-            `is_train=True` under no-grad) raises NotImplementedError. Default: `False`.
+            Save chunk input states and corrected values for backward. This trades
+            activation memory for less computation and can change gradient rounding.
+            Independent of `enable_fwd_cp_cache`. No tensors are saved when gradients
+            are disabled. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -527,9 +518,6 @@ def chunk_gated_delta_rule(
     )
     if is_train is None:
         is_train = needs_backward
-    # Reject an unsupported checkpoint configuration before the no-grad pass masks it.
-    if disable_recompute and is_train and not needs_backward:
-        _require_cache_support()
     enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and needs_backward
     disable_recompute = bool(disable_recompute) and needs_backward
 

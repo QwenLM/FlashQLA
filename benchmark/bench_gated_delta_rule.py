@@ -20,7 +20,7 @@ from flash_qla import (
     chunk_gated_delta_rule_bwd as qla_bwd,
 )
 from flash_qla.ops.gated_delta_rule.chunk import build_cp_context
-from flash_qla.utils import is_ppu, l2norm
+from flash_qla.utils import l2norm
 
 try:
     from fla.ops.gated_delta_rule.chunk import (
@@ -481,7 +481,7 @@ def main():
     parser.add_argument("--skip-fla", action="store_true")
     parser.add_argument("--no-cp", action="store_true", help="Disable chunk parallel")
     parser.add_argument("--disable-recompute", action="store_true",
-                        help="Benchmark FlashQLA training with cached H and V_new on M890P")
+                        help="Benchmark FlashQLA training with cached H and V_new")
     parser.add_argument("--swa-ratio", type=float, default=0.75,
                         help="Fraction of v heads with a decaying g; the rest get g=0 "
                              "(full-history). 0 = every head full-history, which is the "
@@ -493,9 +493,6 @@ def main():
     if not torch.cuda.is_available():
         print("CUDA not available.")
         return
-
-    if args.disable_recompute and not is_ppu():
-        parser.error("--disable-recompute requires the PPU backend")
 
     global HAS_FI, HAS_FLA
     if args.skip_fi:

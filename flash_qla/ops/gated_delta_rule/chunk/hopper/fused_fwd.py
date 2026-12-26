@@ -6,6 +6,7 @@ import tilelang
 import tilelang.language as T
 
 from flash_qla.utils import prepare_chunk_offsets
+from ..nv_cache import store_v_new_tile, zero_v_new_padding
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
@@ -43,6 +44,7 @@ def tilelang_fused_chunk_gdr_fwd(
     is_cp,
     state_v_first,
     block_DV=128,
+    store_v_new=False,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -103,6 +105,7 @@ def tilelang_fused_chunk_gdr_fwd(
         o: T.Tensor(o_shape, dtype=o_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
         ht: T.Tensor(ht_shape, dtype=ht_dtype),
+        v_new: T.Tensor(v_shape, dtype=qkva_dtype),
     ):
         with T.Kernel(T.ceildiv(DV, block_DV) * batch_size * H, threads=512) as (bbhv,):
             bbh, bv = bbhv // T.ceildiv(DV, block_DV), bbhv % T.ceildiv(DV, block_DV)
@@ -355,6 +358,9 @@ def tilelang_fused_chunk_gdr_fwd(
 
                     T.barrier_arrive(data_is_free[i_s % 2])
 
+                if store_v_new and is_varlen and bb == batch_size - 1:
+                    zero_v_new_padding(v_new, batch_idx, bh, seq_end_idx, DV_start, block_DV)
+
             elif tx < 384:
                 T.set_max_nreg(CONSUMER_O_NREG, 1)
 
@@ -584,6 +590,11 @@ def tilelang_fused_chunk_gdr_fwd(
                                     h[batch_idx, chunk_start_idx + i_s, bh, 0:DK, DV_start:DV_end],
                                 )
 
+                        if store_v_new:
+                            # Vd is ready at bar_4. The next bar_0 waits for this store warp.
+                            T.barrier_wait(bar_4, i_s % 2)
+                            T.copy(vd_shared, v_new[batch_idx, right:right + block_S, bh, DV_start:DV_end])
+
                     if num_unmasked_iters < num_iters:
                         seq_split_idx = seq_start_idx + num_unmasked_iters * block_S
                         chunk_split_idx = chunk_start_idx + num_unmasked_iters
@@ -620,6 +631,12 @@ def tilelang_fused_chunk_gdr_fwd(
                                     h_shared,
                                     h[batch_idx, chunk_split_idx, bh, 0:DK, DV_start:DV_end],
                                 )
+
+                        if store_v_new:
+                            T.barrier_wait(bar_4, num_unmasked_iters % 2)
+                            store_v_new_tile(
+                                vd_shared, v_new, batch_idx, bh, seq_split_idx, seq_end_idx, DV_start,
+                            )
 
                     seq_split_idx = seq_start_idx + (num_iters - 1) * block_S
 
@@ -667,6 +684,7 @@ def fused_gdr_fwd(
     cp_seq_map: torch.LongTensor | None = None,
     raw_cu_seqlens: torch.LongTensor | None = None,
     state_v_first: bool = False,
+    v_new: torch.Tensor | None = None,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -767,6 +785,7 @@ def fused_gdr_fwd(
         use_initial_state=use_initial_state,
         store_final_state=output_final_state,
         store_h=output_h,
+        store_v_new=v_new is not None,
         store_o=output_o,
         is_varlen=is_varlen,
         is_cp=is_cp,
@@ -788,6 +807,7 @@ def fused_gdr_fwd(
         o,
         h,
         final_state,
+        v_new if v_new is not None else v,
     )
 
     if not output_final_state:

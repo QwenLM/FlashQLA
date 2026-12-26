@@ -39,7 +39,7 @@ from flash_qla.ops.gated_delta_rule.chunk.cp.comm import (
     pack_hm,
     unpack_hm,
 )
-from flash_qla.utils import is_ppu, l2norm
+from flash_qla.utils import l2norm
 
 try:
     import fla as _fla
@@ -521,7 +521,7 @@ def main():
     parser.add_argument("--mode", choices=["infer", "train"], default="train",
                         help="infer = forward only; train = forward + backward")
     parser.add_argument("--disable-recompute", action="store_true",
-                        help="Cache H and V_new in qla_inter and qla_dual training on M890P")
+                        help="Cache H and V_new in qla_inter and qla_dual training")
     parser.add_argument("--warmup", type=int, default=25,
                         help="fixed warmup iterations per timed step (same on every rank)")
     parser.add_argument("--repeats", type=int, default=100,
@@ -537,8 +537,6 @@ def main():
     is_train = args.mode == "train"
     if args.disable_recompute and not is_train:
         parser.error("--disable-recompute requires --mode train")
-    if args.disable_recompute and not is_ppu():
-        parser.error("--disable-recompute requires the PPU backend")
 
     if int(os.environ.get("WORLD_SIZE", "1")) < 2:
         print("CP benchmark needs world_size >= 2 -- launch with "

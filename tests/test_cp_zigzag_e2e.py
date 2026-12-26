@@ -192,7 +192,6 @@ def test_cp_zigzag(cu_list, world_size, num_k_heads, num_v_heads, g_scale,
 @pytest.mark.slow
 @pytest.mark.needs_bwd
 @pytest.mark.multigpu
-@pytest.mark.m890p
 @pytest.mark.parametrize("enable_intra", MODES)
 def test_cp_zigzag_disable_recompute(enable_intra):
     cfg = ([0, 4096], 2, 8, 16, 1 / 16)
