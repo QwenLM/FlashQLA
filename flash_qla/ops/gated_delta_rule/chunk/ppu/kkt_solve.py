@@ -76,8 +76,6 @@ def tilelang_kkt_solve(
         a32o_shared = T.alloc_shared((32, 32), dtype=qkva_dtype)
         a32o_fragment = T.alloc_fragment((32, 32), dtype=accum_dtype)
 
-        a64_shared = T.alloc_shared((block_S, block_S), dtype=qkva_dtype)
-
         T.annotate_layout(
             {
                 a_shared: tilelang.layout.make_linear_layout(a_shared),
@@ -225,23 +223,15 @@ def tilelang_kkt_solve(
         T.copy(a32o_fragment, a32o_shared)
         T.gemm(a32o_shared, a32i0_shared, a32o_fragment, clear_accum=True)
 
-        # Combine inversion output
-        for j_s, k_s, k_t in T.Parallel(2, 32, 32):
-            a64_shared[j_s * 32 + k_s, j_s * 32 + k_t] = a_shared[
-                j_s * 32 + k_s, j_s * 32 + k_t
-            ]
-        for k_s, k_t in T.Parallel(32, 32):
-            a64_shared[32 + k_s, k_t] = a32o_fragment[k_s, k_t]
-        for k_s, k_t in T.Parallel(32, 32):
-            a64_shared[k_s, 32 + k_t] = 0
-
-        # Save A (unmasked)
-        if right <= seq_end_idx:
-            T.copy(a64_shared, a[bb, left:right, bh, 0:block_S])
-        else:
-            for j_s, j_t in T.Parallel(block_S, block_S):
-                if left + j_s < seq_end_idx:
-                    a[bb, left + j_s, bh, j_t] = a64_shared[j_s, j_t]
+        # The final GEMM leaves both diagonal blocks intact in shared memory.
+        T.copy(a32o_fragment, a32o_shared)
+        for i, j in T.Parallel(32, 32):
+            if left + i < seq_end_idx:
+                a[bb, left + i, bh, j] = a32i0_shared[i, j]
+                a[bb, left + i, bh, j + 32] = 0
+            if left + i + 32 < seq_end_idx:
+                a[bb, left + i + 32, bh, j] = a32o_shared[i, j]
+                a[bb, left + i + 32, bh, j + 32] = a32i1_shared[i, j]
 
     if is_varlen:
 
