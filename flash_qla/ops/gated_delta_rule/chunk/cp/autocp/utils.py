@@ -160,6 +160,8 @@ def schedule_depth(runs, copies: int, P: int) -> float:
     times = [0.0]    # min-heap over the distinct free times
     end = 0.0
     for d, count in runs:
+        if d == 0:
+            continue
         need = count * copies
         while need:
             t = times[0]
