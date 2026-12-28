@@ -7,6 +7,7 @@ import tilelang
 import tilelang.language as T
 
 from flash_qla.utils import prepare_chunk_offsets
+from ..nv_cache import load_v_new_tile
 
 
 @tilelang.jit
@@ -76,6 +77,7 @@ def tilelang_fused_chunk_gdr_bwd(
     use_dht,
     state_v_first,
     store_dh0=True,
+    use_v_new=False,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -130,6 +132,7 @@ def tilelang_fused_chunk_gdr_bwd(
         g: T.Tensor(g_shape, dtype=g_dtype),
         b: T.Tensor(b_shape, dtype=b_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
+        v_new: T.Tensor(v_shape, dtype=qkva_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
         chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
         dq: T.Tensor(v_shape, dtype=qkva_dtype),
@@ -888,10 +891,17 @@ def tilelang_fused_chunk_gdr_bwd(
 
             elif tx < 384:
                 T.set_max_nreg(CONSUMER_A_NREG, 1)
+                if use_v_new:
+                    v_new_fragment = T.alloc_fragment((block_S, DV), dtype=qkva_dtype)
 
                 for i_s in T.serial(num_iters):
                     cur_idx = chunk_start_idx + num_iters - i_s - 1
                     T.barrier_arrive(bar_00)
+                    if use_v_new:
+                        load_v_new_tile(
+                            v_new_fragment, v_new, batch_idx, bh,
+                            seq_start_idx + (num_iters - 1 - i_s) * block_S, seq_end_idx,
+                        )
 
                     # 00
                     T.barrier_wait(bar_00, (i_s + 0) % 2)
@@ -989,12 +999,14 @@ def tilelang_fused_chunk_gdr_bwd(
                         transpose_B=True,
                         clear_accum=True,
                     )
-                    # V' = Ag @ W
-                    T.gemm(
-                        tmp_shared_1_2, tmp_shared_2_2, u_fragment, clear_accum=True
-                    )
-                    # S2[1] V'
-                    T.copy(u_fragment, tmp_shared_2_1)
+                    if use_v_new:
+                        T.copy(v_new_fragment, tmp_shared_2_1)
+                    else:
+                        # V' = Ag @ W
+                        T.gemm(
+                            tmp_shared_1_2, tmp_shared_2_2, u_fragment, clear_accum=True
+                        )
+                        T.copy(u_fragment, tmp_shared_2_1)
                     T.barrier_arrive(bar_06)
 
                     # 06
@@ -1419,6 +1431,7 @@ def fused_gdr_bwd(
     chunk_size: int = 32,
     state_v_first: bool = False,
     output_dh0: bool = True,
+    v_new: torch.Tensor | None = None,
 ):
     batch_size, num_tokens, Hg, K = k.shape
     _, _, H, V = v.shape
@@ -1472,6 +1485,7 @@ def fused_gdr_bwd(
         is_varlen=is_varlen,
         use_dht=use_dht,
         store_dh0=output_dh0,
+        use_v_new=v_new is not None,
         state_v_first=state_v_first,
     )
     tilelang_fused_chunk_gdr_bwd_kernel(
@@ -1484,6 +1498,7 @@ def fused_gdr_bwd(
         g,
         b,
         h,
+        v_new if v_new is not None else v,
         cu_seqlens,
         chunk_offsets,
         dq,

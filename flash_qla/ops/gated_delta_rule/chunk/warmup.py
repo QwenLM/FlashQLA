@@ -5,7 +5,6 @@
 from __future__ import annotations
 
 import math
-import warnings
 
 import torch
 
@@ -70,50 +69,59 @@ def _layout(cfg, rb, S, is_varlen):
     return q, k, v, a, g, b, do, cu, h0
 
 
-def _warm_non_cp(cfg):
-    from flash_qla.ops.gated_delta_rule.chunk import (
-        kkt_solve, fused_gdr_fwd, fused_gdr_h, fused_gdr_bwd,
+def _warm_main(cfg, rb, q, k, v, a, g, b, do, cu, h0, cp_seq_map=None, raw_cu=None):
+    from flash_qla.ops.gated_delta_rule.chunk import fused_gdr_fwd, fused_gdr_h, fused_gdr_bwd
+
+    fwd = dict(
+        q=q, k=k, v=v, a=a, g=g, b=b, scale=cfg.scale,
+        output_final_state=cfg.output_final_state, output_o=True, cu_seqlens=cu,
+        cp_seq_map=cp_seq_map, raw_cu_seqlens=raw_cu, state_v_first=cfg.state_v_first,
     )
-    cs, svf, vl = cfg.chunk_size, cfg.state_v_first, cfg.is_varlen
+    seeds = (h0,)
+    if cfg.disable_recompute and cfg.enable_inter and cu is not None and h0 is None:
+        # Pure inter CP supplies a corrected state on ranks that continue a document.
+        seeds = (None, _h0(rb, cfg.H, cfg.K, cfg.V, cfg.state_v_first, cfg.device))
+    v_new = torch.empty_like(v) if cfg.disable_recompute else None
+    for seed in seeds:
+        # Reentrant checkpoint runs the no-grad forward before the cached replay.
+        fused_gdr_fwd(**fwd, initial_state=seed)
+        if cfg.disable_recompute:
+            _, h, _ = fused_gdr_fwd(**fwd, initial_state=seed, output_h=True, v_new=v_new)
 
-    for S in cfg.S_list:
-        for rb in cfg.rb_sweep:
-            q, k, v, a, g, b, _, cu, h0 = _layout(cfg, rb, S, vl)
-            fused_gdr_fwd(
-                q=q, k=k, v=v, a=a, g=g, b=b, scale=cfg.scale, initial_state=h0,
-                output_final_state=cfg.output_final_state, output_o=True,
-                cu_seqlens=cu, state_v_first=svf,
-            )
-
-        # Everything else here is independent of block_DV -> run once at rb_rep.
-        q, k, v, a, g, b, do, cu, h0 = _layout(cfg, cfg.rb_rep, S, vl)
-        kkt_solve(k=k, b=b, chunk_size=cs, cu_seqlens=cu)
-        if cfg.training:
-            h, _, _ = _h_for_bwd(fused_gdr_h, k, v, a, g, b, h0, cu, svf)
-            _warm_bwd_main(fused_gdr_bwd, q, k, v, a, g, b, do, h, cu, cs, svf, cfg)
-
-
-def _h_for_bwd(fused_gdr_h, k, v, a, g, b, h0, cu, svf):
-    # main-backward prepare_h: store_h=True, store_final_state=False, is_cp=False.
-    return fused_gdr_h(
-        k=k, v=v, a=a, g=g, b=b, initial_state=h0,
-        output_final_state=False, output_h=True, cu_seqlens=cu,
-        num_warmup_chunks=None, state_v_first=svf,
-    )
-
-
-def _warm_bwd_main(fused_gdr_bwd, q, k, v, a, g, b, do, h, cu, cs, svf, cfg):
-    # Warm both terminal-gradient variants for the configured initial state.
-    rb = (len(cu) - 1) if cu is not None else k.shape[0]
-    H, K, V = v.shape[-2], k.shape[-1], v.shape[-1]
-    dht = torch.randn(
-        (rb, H, V, K) if svf else (rb, H, K, V), dtype=torch.float32, device=k.device
-    )
-    for d in (dht, None):
+    # Only forward sweeps block_DV. Warm backward on the matching representative.
+    if not cfg.training or rb != cfg.rb_rep:
+        return
+    if not cfg.disable_recompute:
+        h, _, _ = fused_gdr_h(
+            k=k, v=v, a=a, g=g, b=b, initial_state=h0, output_final_state=False,
+            output_h=True, cu_seqlens=cu, state_v_first=cfg.state_v_first,
+        )
+    dht = _h0(rb, cfg.H, cfg.K, cfg.V, cfg.state_v_first, cfg.device)
+    # Intra CP always supplies a corrected terminal gradient.
+    for d in ((dht,) if cp_seq_map is not None else (dht, None)):
         fused_gdr_bwd(
             q=q, k=k, v=v, a=a, g=g, b=b, do=do, dht=d, h=h, scale=cfg.scale,
-            cu_seqlens=cu, chunk_size=cs, state_v_first=svf, output_dh0=cfg.use_initial_state,
+            cu_seqlens=cu, chunk_size=cfg.chunk_size, state_v_first=cfg.state_v_first,
+            output_dh0=cfg.use_initial_state, v_new=v_new,
         )
+
+
+def _warm_batches(cfg, *, intra):
+    # SM120/121 use a fixed block_DV. Only the legacy non-CP sweep is unchanged.
+    if cfg.chunk_size == 32 and (cfg.disable_recompute or intra):
+        return (cfg.rb_rep,)
+    return cfg.rb_sweep
+
+
+def _warm_non_cp(cfg, is_varlen):
+    from flash_qla.ops.gated_delta_rule.chunk import kkt_solve
+
+    for S in cfg.S_list:
+        for rb in _warm_batches(cfg, intra=False):
+            q, k, v, a, g, b, do, cu, h0 = _layout(cfg, rb, S, is_varlen)
+            if rb == cfg.rb_rep:
+                kkt_solve(k=k, b=b, chunk_size=cfg.chunk_size, cu_seqlens=cu)
+            _warm_main(cfg, rb, q, k, v, a, g, b, do, cu, h0)
 
 
 # ---------------------------------------------------------------------------
@@ -184,7 +192,7 @@ def _warm_correction(cfg):
 
 def _warm_cp(cfg):
     from flash_qla.ops.gated_delta_rule.chunk import (
-        fused_gdr_fwd, fused_gdr_h, fused_gdr_bwd, fused_gdr_dh, correct_initial_states,
+        fused_gdr_h, fused_gdr_dh, correct_initial_states,
         correct_terminal_states, get_warmup_chunks, get_warmup_chunks_bidi,
     )
     try:
@@ -201,12 +209,12 @@ def _warm_cp(cfg):
     def io(P, S):
         return _io(P, S, H, cfg.Hg, K, V, cs, dtype, cfg.gate_dtype, cfg.beta_dtype, device)
 
-    # (1) Exercise preprocessing / correction / dh / main-backward at a
+    # (1) Exercise preprocessing / correction / dh at a
     # two-partition representative; other correction widths were compiled above.
     P = 2
     for S in cfg.S_list:
         q, k, v, a, g, b, do = io(P, S)
-        cu, cp_seq_map, raw_cu, seq_map_r2c, ht_mask, ht_mask_bwd = _cp_meta(P, S, H, device, cfg.cu_seqlens_dtype)
+        cu, _, _, seq_map_r2c, ht_mask, ht_mask_bwd = _cp_meta(P, S, H, device, cfg.cu_seqlens_dtype)
         raw_h0 = _h0(1, H, K, V, svf, device) if cfg.use_initial_state else None
 
         # --- warmup-chunk kernels ---
@@ -245,12 +253,12 @@ def _warm_cp(cfg):
             )
 
         # --- correction (fwd): use_raw_h0 False always; True when h0 present. ---
-        cp_h0 = correct_initial_states(
+        correct_initial_states(
             raw_h0=None, ht_buffer=ht, mt_buffer=mt, fallback_mask=fallback,
             seq_map_r2c=seq_map_r2c, state_v_first=svf,
         )
         if cfg.use_initial_state:
-            cp_h0 = correct_initial_states(
+            correct_initial_states(
                 raw_h0=raw_h0, ht_buffer=ht, mt_buffer=mt, fallback_mask=fallback,
                 seq_map_r2c=seq_map_r2c, state_v_first=svf,
             )
@@ -264,18 +272,6 @@ def _warm_cp(cfg):
                     ht, mt, fallback, seq_map_r2c, raw_h0=raw_h0,
                     state_v_first=svf, compute_m=True,
                 )
-
-        if cfg.training and cfg.enable_intra:
-            h_main, _, _ = fused_gdr_h(
-                k=k, v=v, a=a, g=g, b=b, initial_state=cp_h0,
-                output_final_state=False, output_h=True, cu_seqlens=cu,
-                num_warmup_chunks=None, state_v_first=svf,
-            )
-            dht_main = _h0(P, H, K, V, svf, device)  # cp_dht is a tensor -> use_dht=True
-            fused_gdr_bwd(
-                q=q, k=k, v=v, a=a, g=g, b=b, do=do, dht=dht_main, h=h_main,
-                scale=cfg.scale, cu_seqlens=cu, chunk_size=cs, state_v_first=svf, output_dh0=cfg.use_initial_state,
-            )
 
         # --- backward CP preprocessing ---
         if cfg.training and fused_gdr_dh is not None:
@@ -316,16 +312,11 @@ def _warm_cp(cfg):
     #     real_batch_size (partition count) and let the dispatcher pick+cache block_DV.
     if cfg.enable_intra:
         for S in cfg.S_list:
-            for rb in cfg.rb_sweep:
-                q, k, v, a, g, b, _ = io(rb, S)
+            for rb in _warm_batches(cfg, intra=True):
+                q, k, v, a, g, b, do = io(rb, S)
                 cu, cp_seq_map, raw_cu, *_ = _cp_meta(rb, S, H, device, cfg.cu_seqlens_dtype)
                 cp_h0 = _h0(rb, H, K, V, svf, device)  # dummy; CP main fwd uis=True always
-                fused_gdr_fwd(
-                    q=q, k=k, v=v, a=a, g=g, b=b, scale=cfg.scale, initial_state=cp_h0,
-                    output_final_state=cfg.output_final_state, output_o=True,
-                    cu_seqlens=cu, cp_seq_map=cp_seq_map, raw_cu_seqlens=raw_cu,
-                    state_v_first=svf,
-                )
+                _warm_main(cfg, rb, q, k, v, a, g, b, do, cu, cp_h0, cp_seq_map, raw_cu)
 
 
 # ---------------------------------------------------------------------------
@@ -378,7 +369,7 @@ class _Cfg:
         "H", "Hg", "K", "V", "chunk_size", "dtype", "gate_dtype", "beta_dtype",
         "cu_seqlens_dtype", "device", "scale", "state_v_first", "use_initial_state",
         "output_final_state", "training", "is_varlen", "enable_intra", "enable_inter",
-        "rb_sweep", "rb_rep", "S_list",
+        "rb_sweep", "rb_rep", "S_list", "disable_recompute",
     )
 
 
@@ -401,6 +392,7 @@ def warmup(
     enable_intra: bool = True,
     enable_inter: bool = True,
     use_qk_l2norm_in_kernel: bool = False,
+    disable_recompute: bool = False,
 ) -> None:
     """Precompile the CP and non-CP kernels for a given model config.
 
@@ -435,6 +427,8 @@ def warmup(
             compiles the inter+intra ``aggregate_card_state`` variants (where the
             architecture provides them).
         use_qk_l2norm_in_kernel: also warm the l2norm ``torch.compile`` helpers.
+        disable_recompute: compile the training path that saves chunk states
+            and corrected values, including the matching backward kernel.
     """
     from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 
@@ -457,6 +451,7 @@ def warmup(
     cfg.use_initial_state = use_initial_state
     cfg.output_final_state = output_final_state
     cfg.training = training
+    cfg.disable_recompute = training and disable_recompute
     cfg.is_varlen = is_varlen
     cfg.enable_intra, cfg.enable_inter = enable_intra, enable_inter
 
@@ -467,16 +462,12 @@ def warmup(
     base = 2 * CHUNK_SIZE
     cfg.S_list = [base, base + CHUNK_SIZE // 2]
 
-    _warm_non_cp(cfg)
+    _warm_non_cp(cfg, cfg.is_varlen)
+    if cfg.disable_recompute and enable_inter and not cfg.is_varlen:
+        # Inter CP uses the varlen main kernel even when non-CP inputs are dense.
+        _warm_non_cp(cfg, True)
     if enable_intra or enable_inter:
-        if cfg.chunk_size != 64:
-            warnings.warn(
-                f"CP warmup skipped: the CP warmup-chunk kernels require chunk_size==64 "
-                f"but this architecture uses chunk_size={cfg.chunk_size}.",
-                RuntimeWarning, stacklevel=2,
-            )
-        else:
-            _warm_cp(cfg)
+        _warm_cp(cfg)
     _warm_aux(cfg)
     if use_qk_l2norm_in_kernel:
         _warm_l2norm(cfg)

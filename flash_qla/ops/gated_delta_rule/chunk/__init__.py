@@ -87,15 +87,17 @@ def chunk_gated_delta_rule_fwd(
     enable_fwd_cp_cache: bool = False,
     cp_context: FlashQLACPContext | None = None,
     is_train: bool | None = None,
+    disable_recompute: bool = False,
 ):
     """Run a standalone GDN forward pass.
 
-    By default, infer the AutoCP policy from `enable_fwd_cp_cache`.
-    Either `is_train=True` or requesting a CP cache enables bidirectional
-    intra-card warmup.
+    By default, infer the AutoCP policy from the requested training caches.
+    `disable_recompute=True` also returns the chunk states in `h` and
+    appends the corrected values `v_new` to the usual six outputs. Pass both
+    to backward with the same partition and state layout.
     """
     if is_train is None:
-        is_train = bool(enable_fwd_cp_cache)
+        is_train = bool(enable_fwd_cp_cache or disable_recompute)
 
     if cp_context is None:
         cp_context = _auto_intra_cp_context(
@@ -124,6 +126,7 @@ def chunk_gated_delta_rule_fwd(
     # local intra-chunk partition; inter (and degenerate inter+intra) use the raw
     # local cu_seqlens.
     use_intra_layout = cp_context.is_intra
+    v_new = torch.empty_like(v) if disable_recompute else None
     o, h, final_state = fused_gdr_fwd(
         q=q,
         k=k,
@@ -134,13 +137,20 @@ def chunk_gated_delta_rule_fwd(
         scale=scale,
         initial_state=initial_state,
         output_final_state=output_final_state,
-        output_h=output_h,
+        output_h=output_h or disable_recompute,
         output_o=True,
         cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
         cp_seq_map=cp_context.seq_map_c2r,
         raw_cu_seqlens=cp_context.cu_seqlens,
         state_v_first=state_v_first,
+        v_new=v_new,
     )
+    if disable_recompute:
+        if cp_cache is not None:
+            # The corrected partition starts are only needed to rebuild h.
+            cp_cache.h0 = None
+            cp_cache.requires_h = True
+        return g, A, o, h, final_state, cp_cache, v_new
     return g, A, o, h, final_state, cp_cache
 
 
@@ -160,7 +170,10 @@ def chunk_gated_delta_rule_bwd(
     auto_cp: bool = True,
     cp_cache=None,
     cp_context=None,
+    h: torch.Tensor | None = None,
+    v_new: torch.Tensor | None = None,
 ):
+    """Reuse the matching forward's `h` and `v_new`, or recompute both."""
     if fused_gdr_bwd is None:
         raise NotImplementedError(
             "Backward pass is not implemented for this architecture."
@@ -173,29 +186,45 @@ def chunk_gated_delta_rule_bwd(
             k, v, cu_seqlens, auto_cp, is_train=True,
         )
 
+    main_cu = cp_context.intra_cp_cu_seqlens if cp_context.is_intra else cp_context.cu_seqlens
+    if h is not None or v_new is not None or (cp_cache is not None and cp_cache.requires_h):
+        if h is None or v_new is None:
+            raise ValueError("Pass both h and v_new from a forward with disable_recompute=True")
+        if v_new.shape != v.shape or v_new.dtype != v.dtype or v_new.device != v.device:
+            raise ValueError("v_new must match the shape, dtype and device of v")
+        # Kernel offsets come from the partition, independently of h's storage.
+        chunks = ((k.shape[1] + chunk_size - 1) // chunk_size if main_cu is None
+                  else prepare_chunk_offsets(main_cu, chunk_size)[1])
+        dims = (v.shape[-1], k.shape[-1]) if state_v_first else (k.shape[-1], v.shape[-1])
+        expected = (k.shape[0], chunks, v.shape[2], *dims)
+        if h.shape != expected or h.dtype != k.dtype or h.device != k.device:
+            raise ValueError(f"Expected chunk states h of shape {expected}, dtype {k.dtype} on {k.device}")
+
     h0, dht = cp_preprocess_bwd(
         cp_context, q=q, k=k, v=v, a=A, g=g, beta=beta, do=do, dht=dht, scale=scale,
         initial_state=initial_state,
         state_v_first=state_v_first,
         cp_cache=cp_cache,
+        need_h0=h is None,
     )
 
-    use_intra_layout = cp_context.is_intra
-    h, _, _ = fused_gdr_h(
-        k=k, v=v, a=A, g=g, b=beta,
-        initial_state=h0,
-        output_final_state=False,
-        output_h=True,
-        cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
-        state_v_first=state_v_first,
-    )
+    if h is None:
+        h, _, _ = fused_gdr_h(
+            k=k, v=v, a=A, g=g, b=beta,
+            initial_state=h0,
+            output_final_state=False,
+            output_h=True,
+            cu_seqlens=main_cu,
+            state_v_first=state_v_first,
+        )
     dq, dk, dv, dg, db, dh0 = fused_gdr_bwd(
         q=q, k=k, v=v, a=A, g=g, b=beta,
         do=do, dht=dht, h=h, scale=scale,
-        cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
+        cu_seqlens=main_cu,
         state_v_first=state_v_first,
         # Zigzag lacks the per-segment to per-document dh0 reduction.
         output_dh0=initial_state is not None and not cp_context.is_zigzag,
+        v_new=v_new,
     )
 
     # CP dh0 post-process: intra remaps per-chunk dh0 back to per-raw-seq; inter zeroes
@@ -243,6 +272,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         cp_context=None,
         force_intra_cp: bool = False,
         is_train: bool = False,
+        disable_recompute: bool = False,
     ):
         q_rstd, k_rstd = None, None
         if use_qk_l2norm_in_kernel:
@@ -256,7 +286,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
                 force_intra_cp=force_intra_cp,
             )
 
-        g, A, o, _, final_state, cp_cache = chunk_gated_delta_rule_fwd(
+        result = chunk_gated_delta_rule_fwd(
             q=q,
             k=k,
             v=v,
@@ -265,7 +295,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             scale=scale,
             initial_state=initial_state,
             output_final_state=output_final_state,
-            output_h=False,
+            disable_recompute=disable_recompute,
             cu_seqlens=cu_seqlens,
             state_v_first=state_v_first,
             auto_cp=auto_cp,
@@ -274,7 +304,9 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             is_train=is_train,
         )
 
-        ctx.save_for_backward(q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens)
+        g, A, o, h, final_state, cp_cache = result[:6]
+        v_new = result[6] if disable_recompute else None
+        ctx.save_for_backward(q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens, h, v_new)
         ctx.scale = scale
         ctx.state_v_first = state_v_first
         ctx.autocp = auto_cp
@@ -287,7 +319,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     @input_guard
     @torch.amp.custom_bwd(device_type="cuda")
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
-        q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens = ctx.saved_tensors
+        q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens, h, v_new = ctx.saved_tensors
 
         dq, dk, dv, db, dg, dh0 = chunk_gated_delta_rule_bwd(
             q=q,
@@ -305,6 +337,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             auto_cp=ctx.autocp,
             cp_cache=ctx.cp_cache,
             cp_context=ctx.cp_context,
+            h=h,
+            v_new=v_new,
         )
 
         if ctx.use_qk_l2norm_in_kernel:
@@ -328,6 +362,7 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             None,          # cp_context
             None,          # force_intra_cp
             None,          # is_train
+            None,          # disable_recompute
         )
 
 
@@ -350,6 +385,7 @@ def chunk_gated_delta_rule(
     cp_context=None,
     force_intra_cp: bool = False,
     is_train: bool | None = None,
+    disable_recompute: bool = False,
 ):
     r"""
     Args:
@@ -402,6 +438,11 @@ def chunk_gated_delta_rule(
             input requires grad. Pass `is_train=self.training` inside a checkpointed
             module so the no-grad forward and replay use the same policy.
             Explicit or precomputed CP contexts keep their partitions.
+        disable_recompute (bool):
+            Save chunk input states and corrected values for backward. This trades
+            activation memory for less computation and can change gradient rounding.
+            Independent of `enable_fwd_cp_cache`. No tensors are saved when gradients
+            are disabled. Default: `False`.
 
     Returns:
         o (torch.Tensor):
@@ -478,6 +519,7 @@ def chunk_gated_delta_rule(
     if is_train is None:
         is_train = needs_backward
     enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and needs_backward
+    disable_recompute = bool(disable_recompute) and needs_backward
 
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
         q,
@@ -496,6 +538,7 @@ def chunk_gated_delta_rule(
         cp_context,
         force_intra_cp,
         is_train,
+        disable_recompute,
     )
 
     return o, final_state

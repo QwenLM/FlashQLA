@@ -120,7 +120,7 @@ def _reference(q, k, v, g, beta, cu_g, scale):
     return dict(o=o_r, dq=dq, dk=dk, dv=dv, db=db, dg=dg)
 
 
-def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group):
+def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group, disable_recompute):
     cu_list, _, Hk, Hv, g_scale = cfg
     T = cu_list[-1]
 
@@ -146,6 +146,7 @@ def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, gr
         leaves["q"], leaves["k"], leaves["v"], leaves["g"], leaves["beta"],
         scale=scale, initial_state=None, output_final_state=False,
         cu_seqlens=None, state_v_first=state_v_first, cp_context=ctx,
+        disable_recompute=disable_recompute,
     )
     o.float().sum().backward()
     dist.barrier()
@@ -156,10 +157,10 @@ def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, gr
         assert_relative(leaves[lname].grad, ref[gname][:, idx], f"{tag} {gname}")
 
 
-def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port):
+def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port, disable_recompute=False):
     try:
         group = _init_distributed(rank, world_size, port)
-        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group)
+        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group, disable_recompute)
     finally:
         _cleanup_distributed()
 
@@ -185,3 +186,13 @@ def test_cp_zigzag(cu_list, world_size, num_k_heads, num_v_heads, g_scale,
         join=True,
         start_method="spawn",
     )
+
+
+@pytest.mark.gpu
+@pytest.mark.slow
+@pytest.mark.needs_bwd
+@pytest.mark.multigpu
+@pytest.mark.parametrize("enable_intra", MODES)
+def test_cp_zigzag_disable_recompute(enable_intra):
+    cfg = ([0, 4096], 2, 8, 16, 1 / 16)
+    mp.spawn(_cp_worker, args=(2, enable_intra, cfg, torch.bfloat16, False, _free_port(), True), nprocs=2)

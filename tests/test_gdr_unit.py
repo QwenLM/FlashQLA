@@ -26,6 +26,10 @@ from gdr_common import (
 # Constants
 # ---------------------------------------------------------------------------
 DETERMINISM_ITERS = 1000
+RECOMPUTE_MODES = [
+    pytest.param(False, id="recompute"),
+    pytest.param(True, id="save_h_v_new"),
+]
 
 # (B, T, Hk, Hv, varlen, cu_seqlens, check_h, long_memory)
 CONFIGS = [
@@ -694,7 +698,8 @@ def test_forced_cp_gradients(dtype, state_v_first, use_h0, boundaries):
 @pytest.mark.parametrize("force_cp", [False, True], ids=["noncp", "cp"])
 @pytest.mark.parametrize("use_h0", [False, True], ids=["no_h0", "h0"])
 @pytest.mark.parametrize("use_dht", [False, True], ids=["no_dht", "dht"])
-def test_e2e_autograd(dtype, use_h0, force_cp, use_dht):
+@pytest.mark.parametrize("disable_recompute", RECOMPUTE_MODES)
+def test_e2e_autograd(dtype, use_h0, force_cp, use_dht, disable_recompute):
     """Public autograd API end-to-end across dtypes."""
     from flash_qla.utils import l2norm
     from flash_qla.ops.gated_delta_rule.chunk import chunk_gated_delta_rule
@@ -761,6 +766,7 @@ def test_e2e_autograd(dtype, use_h0, force_cp, use_dht):
         cu_seqlens=cu_seqlens,
         auto_cp=force_cp,
         force_intra_cp=force_cp,
+        disable_recompute=disable_recompute,
     )
     assert o.dtype == dtype
     loss = (o.float() * do.float()).sum()
@@ -779,6 +785,160 @@ def test_e2e_autograd(dtype, use_h0, force_cp, use_dht):
     assert_relative(b_g.grad, db_ref, f"db ({tag})")
     if use_h0:
         assert_relative(h0_g.grad, dh0_ref, f"dh0 ({tag})")
+
+
+@pytest.mark.gpu
+def test_disable_recompute_retains_states_and_values():
+    from flash_qla import chunk_gated_delta_rule, chunk_gated_delta_rule_fwd
+
+    q, k, v, g, beta, *_ = make_inputs(2, 129, 2, 4, False, None, False, True)
+    kwargs = dict(auto_cp=False, state_v_first=True)
+    _, _, _, h, _, _ = chunk_gated_delta_rule_fwd(q, k, v, g, beta, output_h=True, **kwargs)
+    v.requires_grad_()
+
+    def retained_bytes(**options):
+        sizes = []
+
+        def pack(t):
+            sizes.append(t.nbytes)
+            return t.detach()
+
+        with torch.autograd.graph.saved_tensors_hooks(pack, lambda t: t):
+            chunk_gated_delta_rule(q, k, v, g, beta, **kwargs, **options)
+        return sum(sizes)
+
+    assert retained_bytes(disable_recompute=True) - retained_bytes() == h.nbytes + v.nbytes
+
+
+@pytest.mark.gpu
+def test_disable_recompute_cp_cache():
+    from flash_qla import chunk_gated_delta_rule_bwd, chunk_gated_delta_rule_fwd
+    from flash_qla.ops.gated_delta_rule.chunk import build_cp_context
+
+    q, k, v, g, beta, do, _, _, h0, dht, cu, scale = make_inputs(
+        1, 4096, 2, 4, True, [0, 4096], True, False,
+    )
+    ctx = build_cp_context(cu, enable_inter=False, num_v_heads=4, force_intra_cp=True)
+    kwargs = dict(scale=scale, initial_state=h0, cp_context=ctx)
+    g, A, _, h, _, cache, v_new = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, enable_fwd_cp_cache=True, disable_recompute=True, **kwargs,
+    )
+    assert cache.h0 is None
+    assert cache.mt is not None
+    args = (q, k, v, g, beta, A, do, dht)
+    cached = chunk_gated_delta_rule_bwd(*args, h=h, v_new=v_new, cp_cache=cache, **kwargs)
+    rebuilt = chunk_gated_delta_rule_bwd(*args, h=h, v_new=v_new, **kwargs)
+    torch.testing.assert_close(cached, rebuilt, rtol=0, atol=0)
+    with pytest.raises(ValueError, match="both h and v_new"):
+        chunk_gated_delta_rule_bwd(*args, cp_cache=cache, **kwargs)
+
+
+@pytest.mark.gpu
+def test_disable_recompute_stores_values_before_decay():
+    from flash_qla import chunk_gated_delta_rule_fwd
+
+    # With zero keys the corrected value is exactly beta * v, even under decay.
+    end = 2 * CHUNK_SIZE + 2
+    q, k, v, g, beta, *_, cu, _ = make_inputs(
+        1, end + CHUNK_SIZE + 3, 2, 4, True, [0, 1, CHUNK_SIZE + 2, end], False, False,
+    )
+    k.zero_()
+    g.fill_(-0.125)
+    beta.fill_(0.5)
+    *_, v_new = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, cu_seqlens=cu, auto_cp=False, disable_recompute=True,
+    )
+    torch.testing.assert_close(v_new[:, :end], v[:, :end] * 0.5, rtol=0, atol=0)
+    assert torch.count_nonzero(v_new[:, end:]) == 0
+
+
+@pytest.mark.gpu
+def test_disable_recompute_zero_beta_and_padded_tail():
+    from flash_qla import chunk_gated_delta_rule_bwd, chunk_gated_delta_rule_fwd
+
+    # Unit vectors, no decay. Each zero-beta update has a derivative of one
+    # at every remaining output in its document, including across chunks.
+    q = torch.zeros(1, 129, 2, 128, dtype=torch.bfloat16, device=DEVICE)
+    q[..., 0] = 1
+    k = q.clone()
+    v = q.repeat_interleave(2, dim=2)
+    g = torch.zeros(v.shape[:3], device=DEVICE)
+    beta = torch.zeros_like(g)
+    beta[:, 0] = 1
+    cu = torch.tensor([0, 1, 66], dtype=torch.int32, device=DEVICE)
+    kwargs = dict(scale=1.0, cu_seqlens=cu, auto_cp=False)
+    g, A, _, h, _, _, v_new = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, disable_recompute=True, **kwargs,
+    )
+    torch.testing.assert_close(v_new[:, :1], v[:, :1], rtol=0, atol=0)
+    assert torch.count_nonzero(v_new[:, 1:]) == 0
+    _, _, _, db, _, _ = chunk_gated_delta_rule_bwd(
+        q, k, v, g, beta, A, do=v, h=h, v_new=v_new, **kwargs,
+    )
+    expected = torch.zeros_like(beta)
+    expected[:, 0] = 1
+    expected[:, 1:66] = torch.arange(65, 0, -1, device=DEVICE)[:, None]
+    torch.testing.assert_close(db, expected, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+def test_disable_recompute_fp16_large_terminal_grad():
+    from flash_qla import chunk_gated_delta_rule
+
+    # The unscaled solve gradient at token 1 is 66,562.5, but all final
+    # gradients fit in FP16. The other key components keep the keys normalized.
+    q = torch.zeros(1, 3, 2, 128, device=DEVICE, dtype=torch.float16)
+    k = torch.zeros_like(q)
+    k[:, 0, :, 2] = k[:, 1, :, 0] = 1
+    k[:, 2, :, 0] = 0.5
+    k[:, 2, :, 1] = 0.75
+    k[:, 2, :, 3] = (3 / 16) ** 0.5
+    v = torch.zeros(1, 3, 4, 128, device=DEVICE, dtype=q.dtype)
+    v[:, 0, :, 0] = 0.5
+    v[:, 1:, :, 0] = 0.125
+    g = torch.zeros(v.shape[:3], device=DEVICE)
+    beta = torch.full_like(g, 0.5)
+    beta[:, 1] = 0.125
+    beta[:, 2] = 0.875
+    dht = torch.zeros(1, 4, 128, 128, device=DEVICE)
+    dht[:, :, 0, 0] = 60000
+    dht[:, :, 1, 0] = -60000
+
+    q64, k64, v64, g64, beta64 = (t.double() for t in (q, k, v, g, beta))
+    gr, _, A, _, _ = chunk_gated_delta_rule_fwd_ref(q64, k64, v64, g64, beta64, chunk_size=CHUNK_SIZE)
+    _, dk, dv, db, dg, _ = chunk_gated_delta_rule_bwd_ref(
+        q64, k64, v64, gr, beta64, A, 128 ** -0.5, None, torch.zeros_like(v64), dht.double(),
+        chunk_size=CHUNK_SIZE,
+    )
+    inputs = tuple(t.requires_grad_() for t in (k, v, g, beta))
+    _, ht = chunk_gated_delta_rule(
+        q, *inputs, output_final_state=True, auto_cp=False, disable_recompute=True,
+    )
+    grads = torch.autograd.grad(ht, inputs, dht)
+    for name, got, ref in zip(("dk", "dv", "dg", "db"), grads, (dk, dv, dg, db)):
+        assert_relative(got, ref, name)
+
+
+@pytest.mark.gpu
+def test_disable_recompute_rejects_mismatched_cache():
+    from flash_qla import chunk_gated_delta_rule_bwd, chunk_gated_delta_rule_fwd
+
+    q, k, v, g, beta, do, *_, cu, scale = make_inputs(
+        1, 128, 2, 4, True, [0, 47, 128], False, False,
+    )
+    g, A, _, h, _, _, v_new = chunk_gated_delta_rule_fwd(
+        q, k, v, g, beta, scale, cu_seqlens=cu, disable_recompute=True, auto_cp=False,
+    )
+    # The packed layout starts a new chunk at token 47. Dense inputs need fewer chunks.
+    with pytest.raises(ValueError, match="chunk"):
+        chunk_gated_delta_rule_bwd(q, k, v, g, beta, A, do, auto_cp=False, h=h, v_new=v_new)
+    for partial in (dict(h=h), dict(v_new=v_new)):
+        with pytest.raises(ValueError, match="both h and v_new"):
+            chunk_gated_delta_rule_bwd(q, k, v, g, beta, A, do, cu_seqlens=cu, auto_cp=False, **partial)
+    with pytest.raises(ValueError, match="v_new must match"):
+        chunk_gated_delta_rule_bwd(
+            q, k, v, g, beta, A, do, cu_seqlens=cu, auto_cp=False, h=h, v_new=v_new[:, :-1],
+        )
 
 
 @pytest.fixture
@@ -822,7 +982,7 @@ def test_no_grad_defaults_to_inference(checkpoint_inputs):
         torch.use_deterministic_algorithms(False)
         ref = chunk_gated_delta_rule(*checkpoint_inputs, output_final_state=True, is_train=False)
         torch.use_deterministic_algorithms(True)
-        for kwargs in ({}, {"is_train": False}):
+        for kwargs in ({}, {"is_train": False}, {"disable_recompute": True}):
             actual = chunk_gated_delta_rule(*checkpoint_inputs, output_final_state=True, **kwargs)
             torch.testing.assert_close(actual, ref, rtol=0, atol=0)
     finally:
@@ -832,7 +992,9 @@ def test_no_grad_defaults_to_inference(checkpoint_inputs):
 @pytest.mark.gpu
 @pytest.mark.needs_bwd
 @pytest.mark.parametrize("cache", [False, True])
-def test_checkpoint_training_mode(checkpoint_inputs, cache):
+@pytest.mark.parametrize("disable_recompute", RECOMPUTE_MODES)
+@pytest.mark.parametrize("use_reentrant", [False, True])
+def test_checkpoint_training_mode(checkpoint_inputs, cache, disable_recompute, use_reentrant):
     from torch.utils.checkpoint import checkpoint
     from flash_qla import chunk_gated_delta_rule
 
@@ -842,11 +1004,12 @@ def test_checkpoint_training_mode(checkpoint_inputs, cache):
         # Like a projection inside the checkpoint, x * 0.5 has no grad on the first pass.
         return chunk_gated_delta_rule(
             q, k, x * 0.5, g, beta, enable_fwd_cp_cache=cache, is_train=is_train,
+            disable_recompute=disable_recompute,
         )[0]
 
     def run(recompute):
         x = v.detach().requires_grad_()
-        out = checkpoint(block, x, True, use_reentrant=True) if recompute else block(x)
+        out = checkpoint(block, x, True, use_reentrant=use_reentrant) if recompute else block(x)
         out.float().square().sum().backward()
         return out, x.grad
 
@@ -856,7 +1019,8 @@ def test_checkpoint_training_mode(checkpoint_inputs, cache):
 @pytest.mark.gpu
 @pytest.mark.needs_bwd
 @pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
-def test_initial_state_grad_without_final_state(state_v_first):
+@pytest.mark.parametrize("disable_recompute", RECOMPUTE_MODES)
+def test_initial_state_grad_without_final_state(state_v_first, disable_recompute):
     from flash_qla import chunk_gated_delta_rule
 
     q, k, v, g, beta, do, _, _, h0, _, _, _ = make_inputs(
@@ -867,7 +1031,7 @@ def test_initial_state_grad_without_final_state(state_v_first):
     for final in (True, False):
         o, ht = chunk_gated_delta_rule(
             q, k, v, g, beta, initial_state=h0, output_final_state=final, auto_cp=False,
-            state_v_first=state_v_first,
+            state_v_first=state_v_first, disable_recompute=disable_recompute,
         )
         assert (ht is not None) == final
         grads.append(torch.autograd.grad(o, h0, do)[0])
@@ -979,7 +1143,8 @@ def test_fwd_empty_sequence(num_v_heads, dtype, state_v_first, use_h0, empty_fir
 @pytest.mark.gpu
 @pytest.mark.slow
 @pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
-def test_warmup_smoke(dtype):
+@pytest.mark.parametrize("disable_recompute", RECOMPUTE_MODES)
+def test_warmup_smoke(dtype, disable_recompute):
     """Warm all kernel variants for the active architecture, including CP backward."""
     from flash_qla.ops.gated_delta_rule.chunk import warmup
 
@@ -988,6 +1153,7 @@ def test_warmup_smoke(dtype):
         num_qk_heads=8,
         dtype=dtype,
         training=True,
+        disable_recompute=disable_recompute,
         is_varlen=True,
         enable_intra=True,
         enable_inter=False,
