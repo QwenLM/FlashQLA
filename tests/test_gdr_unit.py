@@ -488,7 +488,7 @@ def test_prepare_chunk_indices_preserves_empty_documents():
     from flash_qla.utils import prepare_chunk_indices
     from flash_qla.utils.index import prepare_varlen_metadata
 
-    cu = torch.tensor([0, 64, 64, 128], device=DEVICE, dtype=torch.int32)
+    cu = torch.tensor([0, CHUNK_SIZE, CHUNK_SIZE, 2 * CHUNK_SIZE], device=DEVICE, dtype=torch.int32)
     indices = prepare_chunk_indices(cu, CHUNK_SIZE)
     assert indices.tolist() == [[0, 0], [2, 0]]
 
@@ -925,6 +925,73 @@ def test_backend_dispatch():
         assert tilelang_fused_chunk_gdr_fwd.target == _PPU_TARGET
         assert tilelang_fused_chunk_gdr_bwd.target == _PPU_TARGET
         assert tilelang_prepare_dh.target == _PPU_TARGET
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+@pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
+def test_empty_documents_preserve_states_and_gradients(state_v_first):
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta, do, _, _, h0, dht, cu, _ = make_inputs(
+        1, 130, 2, 4, True, [0, 0, 65, 65, 130, 130], True, state_v_first,
+    )
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta, h0))
+
+    def run(lengths, states, terminal):
+        o, ht = chunk_gated_delta_rule(
+            *inputs[:5], initial_state=states, cu_seqlens=lengths,
+            output_final_state=True, auto_cp=False, state_v_first=state_v_first,
+        )
+        return o, ht, *torch.autograd.grad((o, ht), (*inputs[:5], states), (do, terminal))
+
+    o, ht, *grads, dh0 = run(cu, h0, dht)
+    assert torch.equal(ht[::2], h0[::2])
+    assert torch.equal(dh0[::2], dht[::2])
+    ref = run(cu[::2].contiguous(), h0[1::2].contiguous(), dht[1::2].contiguous())
+    torch.testing.assert_close((o, ht[1::2], *grads, dh0[1::2]), ref, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+def test_capture_first_backward_for_new_intra_partition():
+    from flash_qla import chunk_gated_delta_rule
+
+    stream = torch.cuda.Stream()
+    with torch.cuda.stream(stream):
+        q, k, v, g, beta, do, *_, cu, _ = make_inputs(
+            1, 8192, 2, 4, True, [0, 8192], False, False,
+        )
+        q.requires_grad_()
+
+        def forward(offsets):
+            return chunk_gated_delta_rule(q, k, v, g, beta, cu_seqlens=offsets, force_intra_cp=True)[0]
+
+        # Warm the kernels, then capture the first backward for fresh offsets.
+        ref, = torch.autograd.grad(forward(cu), q, do)
+        out = forward(cu.clone())
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            grad, = torch.autograd.grad(out, q, do)
+        graph.replay()
+        torch.testing.assert_close(grad, ref, rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+def test_prepared_empty_document_without_terminal_grad():
+    from flash_qla import chunk_gated_delta_rule
+    from flash_qla.utils.index import prepare_varlen_metadata
+
+    q, k, v, g, beta, do, _, _, h0, _, cu, _ = make_inputs(
+        1, 130, 2, 4, True, [0, 65, 65, 130], True, False,
+    )
+    prepare_varlen_metadata(cu, cu.cpu())
+    h0.requires_grad_()
+    o, _ = chunk_gated_delta_rule(q, k, v, g, beta, initial_state=h0, cu_seqlens=cu, auto_cp=False)
+    dh0, = torch.autograd.grad(o, h0, do)
+    assert torch.count_nonzero(dh0[1]) == 0
+    assert torch.count_nonzero(dh0[0]) and torch.count_nonzero(dh0[2])
 
 
 # Zero-length segment must pass h0 through (or zeros) without NaN/Inf.

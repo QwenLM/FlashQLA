@@ -135,6 +135,15 @@ def stub_group(monkeypatch):
 
 
 @pytest.mark.gpu
+def test_inter_empty_document_slots(stub_group):
+    cu = torch.tensor([0, 64, 64, 128, 128, 256], device=DEV, dtype=torch.int32)
+    # Only the empty document at 64 lies strictly inside a rank.
+    for rank, expected in enumerate(([0, 64, 64, 128], [0, 128])):
+        ctx = build_cp_context(cu, group=stub_group(2, rank), enable_intra=False)
+        assert ctx.cu_seqlens.tolist() == expected
+
+
+@pytest.mark.gpu
 @pytest.mark.parametrize("world_size", [2, 3, 4])
 def test_inter_intra_matches_both_refs(stub_group, world_size):
     # The merge must carry the inter topology *and* an intra split built over the

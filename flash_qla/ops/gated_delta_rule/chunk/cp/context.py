@@ -402,7 +402,7 @@ def _calc_inter_cp_seqs(
 
     local_cu_seqlens_cpu = (
         subset_cu_seqlens.clamp(min=rank_start, max=rank_end) - rank_start
-    ).unique_consecutive().to(torch.int32)
+    ).to(torch.int32)
     local_cu_seqlens_gpu = copy_to_device(
         local_cu_seqlens_cpu, cu_seqlens.device, non_blocking=True)
 
