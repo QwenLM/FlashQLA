@@ -44,12 +44,12 @@ def predict(coefs: dict, feat: StructFeatures, is_train: bool = True,
 
 def wave_candidates(chunks, H: int, P: int, min_S: int = MIN_LCP):
     cmax, total = max(chunks), sum(chunks)
-    if min_S > cmax:
+    if min_S >= cmax:
         return
-    last = None  # consecutive waves can share an S once the steps get small
+    last = cmax  # decide() already priced the unsplit baseline.
     for w in range(1, max(1, math.ceil(total * H / (min_S * P))) + 1):
         s = min(cmax, max(min_S, math.ceil(total * H / (w * P))))
-        if last is None or s < last:
+        if s < last:
             last = s
             yield s
         if s <= min_S:

@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 from flash_qla.ops.gated_delta_rule.chunk.cp import build_cp_context
+from flash_qla.ops.gated_delta_rule.chunk.cp.autocp import decide
 from flash_qla.ops.gated_delta_rule.chunk.cp.context import (
     _build_intra_cp_context,
     _calc_inter_cp_seqs,
@@ -246,6 +247,15 @@ def test_zigzag_fold_slots_on_cpu(world_size, dtype):
         assert torch.equal(local, h_by_rank[rank])
 
 
+def test_autocp_budget_counts_only_splits():
+    # The first wave would repeat the separately priced no-CP baseline.
+    chunks = [128]
+    result = decide(num_chunks=chunks, num_v_heads=48, P=39, arch="m890p", max_evals=3, debug=True)
+    sizes = [s for s, _ in result["sweep"]]
+    assert max(chunks) not in sizes
+    assert len(sizes) == len(set(sizes)) == 3
+
+
 @pytest.mark.gpu
 @pytest.mark.parametrize("tokens", [256, 8192])
 def test_prepared_auto_cp_uses_host_lengths(tokens):
@@ -268,6 +278,19 @@ def test_prepared_auto_cp_uses_host_lengths(tokens):
         torch.testing.assert_close(actual.intra_cp_cu_seqlens, expected.intra_cp_cu_seqlens)
         torch.testing.assert_close(offsets, prepare_chunk_offsets(expected.intra_cp_cu_seqlens, CHUNK_SIZE)[0])
         torch.testing.assert_close(indices, prepare_chunk_indices(expected.intra_cp_cu_seqlens, CHUNK_SIZE))
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("heads,bounds", [
+    (24, [0, 4096]), (12, [0, 4096, 8192]),  # one DV128 wave
+    (16, [0, 192, 8192]), (12, [0, 2048, 3584]),  # unequal partition lengths
+    (24, [0, 1024]), (16, [0, 6144, 7168, 8192]),  # short and unbalanced packs
+])
+def test_m890p_avoids_redundant_intra_cp(heads, bounds):
+    cu = torch.tensor(bounds, dtype=torch.int32, device=DEV)
+    ctx = build_cp_context(cu, enable_inter=False, num_v_heads=heads, is_train=False)
+    assert not ctx.is_intra
 
 
 @pytest.mark.gpu
