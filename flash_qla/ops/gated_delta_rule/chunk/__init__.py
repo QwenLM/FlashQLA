@@ -21,7 +21,7 @@ if is_ppu() and compute_version == "8.9":
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
     from .ppu import fused_gdr_dh, aggregate_card_state
     CHUNK_SIZE = 64
-    _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
+    _CP_SUPPORTS_SLOT_SCAN = True
 elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state

@@ -34,23 +34,6 @@ def _assert_inter_intra_supported(is_inter, is_intra, aggregate_card_state):
 # shared inter correction: gather this card's boundary (h, M) with its neighbours and
 # correct it into a per-seq card state (fwd) / terminal grad (bwd).
 # ---------------------------------------------------------------------------
-def _ppu_boundary(peers, h, m, state_v_first, reverse):
-    """Use the packed scan only for the M890P FP32 K-major layout."""
-    from flash_qla.ops.gated_delta_rule.chunk import compute_version
-
-    if (compute_version != "8.9" or state_v_first or not len(peers)
-            or h.dtype != torch.float32 or m.dtype != torch.float32
-            or h.shape != m.shape or h.shape[1:] != (128, 128)):
-        return None
-    try:
-        from ..ppu.boundary import scan_boundary
-    except ModuleNotFoundError as exc:
-        if exc.name != "triton":
-            raise
-        return None
-    return scan_boundary(peers, h.shape[0], reverse)
-
-
 def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
     """Gather per-seq (h, M) over the ``pre`` cards sharing this card's first local
     sequence and correct it; returns the per-seq card_h0 with seq[0] corrected (seq[1:]
@@ -69,9 +52,6 @@ def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
     else:
         hm = pack_hm(h_seq[-1], m_seq[-1])
         ag_hm, _ = all_gather_into_tensor(hm, group=cp_context.group)
-        boundary_h0 = _ppu_boundary(
-            ag_hm[rank - pre:rank], h_seq[-1], m_seq[-1], state_v_first, False,
-        )
 
     if cp_context.is_first_rank:
         return initial_state
@@ -84,7 +64,7 @@ def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
             None, h_buf, m_buf, None, seq_map, state_v_first=state_v_first,
             h_slot=h_slot, m_slot=m_slot, out_slot=out_slot,
         )
-    elif boundary_h0 is None:
+    else:
         h_buf, m_buf = unpack_hm(ag_hm[rank - pre: rank + 1], h_seq[-1], m_seq[-1])
         seq_map, fb_mask = cp_context.get_fwd_scan_tensors(Hv)
         cp_h0_all = correct_initial_states(
@@ -92,6 +72,9 @@ def _inter_correct_fwd(h_seq, m_seq, initial_state, cp_context, state_v_first):
             fallback_mask=fb_mask, seq_map_r2c=seq_map, state_v_first=state_v_first,
         )
         boundary_h0 = cp_h0_all[pre]
+    if initial_state is None and h_seq.shape[0] == 1 and _CP_SUPPORTS_SLOT_SCAN:
+        # The scan already produced the entire local state.
+        return boundary_h0.unsqueeze(0)
     if initial_state is None:
         card_h0 = torch.zeros(h_seq.shape, dtype=torch.float32, device=h_seq.device)
     else:
@@ -120,17 +103,9 @@ def _inter_correct_bwd(dh_seq, m_first, dht, cp_context, state_v_first):
     else:
         hm = pack_hm(dh_seq[0], m_first)
         ag_hm, _ = all_gather_into_tensor(hm, group=cp_context.group)
-        boundary_dht = _ppu_boundary(
-            ag_hm[rank + 1:rank + 1 + post], dh_seq[0], m_first, state_v_first, True,
-        )
 
     if dht is None and cp_context.is_last_rank:
         return None
-    if dht is None:
-        card_dht = torch.zeros(dh_seq.shape, dtype=torch.float32, device=dh_seq.device)
-    else:
-        card_dht = (dht.to(dtype=torch.float32, copy=True)
-                    if _CP_SUPPORTS_SLOT_SCAN else dht.clone())
     if not cp_context.is_last_rank:
         if _CP_SUPPORTS_SLOT_SCAN:
             seq_map, h_slot, m_slot, out_slot = cp_context.get_inter_fold_tensors(
@@ -140,13 +115,21 @@ def _inter_correct_bwd(dh_seq, m_first, dht, cp_context, state_v_first):
                 None, dh_buf, m_buf, None, seq_map, state_v_first=state_v_first,
                 h_slot=h_slot, m_slot=m_slot, out_slot=out_slot,
             )
-        elif boundary_dht is None:
+        else:
             dh_buf, m_buf = unpack_hm(ag_hm[rank: rank + 1 + post], dh_seq[0], m_first)
             seq_map, fb_mask = cp_context.get_bwd_scan_tensors(Hv)
             boundary_dht = correct_terminal_states(
                 raw_dht=None, dht_buffer=dh_buf, mt_buffer=m_buf,
                 fallback_mask=fb_mask, seq_map_r2c=seq_map, state_v_first=state_v_first,
             )[0]
+        if dht is None and N == 1 and _CP_SUPPORTS_SLOT_SCAN:
+            return boundary_dht.unsqueeze(0)
+    if dht is None:
+        card_dht = torch.zeros(dh_seq.shape, dtype=torch.float32, device=dh_seq.device)
+    else:
+        card_dht = (dht.to(dtype=torch.float32, copy=True)
+                    if _CP_SUPPORTS_SLOT_SCAN else dht.clone())
+    if not cp_context.is_last_rank:
         card_dht[N - 1] = boundary_dht
     return card_dht
 

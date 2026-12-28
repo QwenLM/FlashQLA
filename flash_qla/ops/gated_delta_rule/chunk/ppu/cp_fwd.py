@@ -314,6 +314,7 @@ def tilelang_correct_h0(
     store_intra_h0: bool = True,
     store_inter_h: bool = False,
     compute_m: bool = False,
+    use_slots: bool = False,
 ):
     cp_batch_size = T.dynamic("cp_batch_size")
     raw_batch_size = T.dynamic("raw_batch_size")
@@ -364,20 +365,38 @@ def tilelang_correct_h0(
             T.gemm(A_hi[0:M, :], B_hi[0:N, :], C, transpose_B=True, clear_accum=False)
 
     @T.macro
-    def kernel_body(
-        bb,
-        bh,
-        bv,
-        seq_start_idx,
-        seq_end_idx,
-        num_iters,
-        ht_buffer,
-        mt_buffer,
-        fallback_mask,
-        seq_map_r2c,
-        cp_h0,
-        h_fragment,
-    ):
+    def correct_body(bbhv, raw_h0, ht_buffer, mt_buffer, fallback_mask,
+                     seq_map_r2c, cp_h0, h_slot, m_slot, out_slot):
+        bbh, bv = (
+            bbhv // T.ceildiv(DV, block_DV),
+            bbhv % T.ceildiv(DV, block_DV),
+        )
+        bb, bh = bbh // H, bbh % H
+
+        seq_start_idx = T.alloc_var("int32")
+        seq_end_idx = T.alloc_var("int32")
+        num_iters = T.alloc_var("int32")
+        seq_start_idx = seq_map_r2c[bb]
+        seq_end_idx = seq_map_r2c[bb + 1]
+        num_iters = seq_end_idx - seq_start_idx
+
+        h_fragment = T.alloc_fragment(
+            (block_DV, DK) if state_v_first else (DK, block_DV),
+            dtype=accum_dtype,
+        )
+        if not use_raw_h0:
+            T.clear(h_fragment)
+        elif state_v_first:
+            T.copy(
+                raw_h0[bb, bh, bv * block_DV : (bv + 1) * block_DV, 0:DK],
+                h_fragment,
+            )
+        else:
+            T.copy(
+                raw_h0[bb, bh, 0:DK, bv * block_DV : (bv + 1) * block_DV],
+                h_fragment,
+            )
+
         h_shared = T.alloc_shared(
             (block_DV, DK) if state_v_first else (DK, block_DV),
             dtype=h_buffer_dtype,
@@ -402,31 +421,29 @@ def tilelang_correct_h0(
 
         for i_s in T.Pipelined(num_iters - 1, num_stages=2):
             idx = seq_start_idx + num_iters - 1 - i_s if reverse else seq_start_idx + i_s
+            h_idx = T.cast(h_slot[idx], "int32") if use_slots else idx
+            m_idx = T.cast(m_slot[idx], "int32") if use_slots else idx
+            w_idx = T.cast(out_slot[idx], "int32") if use_slots else idx
+            if w_idx >= 0:
+                if state_v_first:
+                    T.copy(h_fragment, cp_h0[w_idx, bh, DV_start:DV_end, 0:DK])
+                else:
+                    T.copy(h_fragment, cp_h0[w_idx, bh, 0:DK, DV_start:DV_end])
             if state_v_first:
                 T.copy(
-                    h_fragment,
-                    cp_h0[idx, bh, DV_start:DV_end, 0:DK],
-                )
-            else:
-                T.copy(
-                    h_fragment,
-                    cp_h0[idx, bh, 0:DK, DV_start:DV_end],
-                )
-            if state_v_first:
-                T.copy(
-                    ht_buffer[idx, bh, DV_start:DV_end, 0:DK],
+                    ht_buffer[h_idx, bh, DV_start:DV_end, 0:DK],
                     h_shared,
                 )
             else:
                 T.copy(
-                    ht_buffer[idx, bh, 0:DK, DV_start:DV_end],
+                    ht_buffer[h_idx, bh, 0:DK, DV_start:DV_end],
                     h_shared,
                 )
-            T.copy(mt_buffer[idx, bh, 0:DK, 0:DK], m_shared)
-            if fallback_mask[idx, bh]:
+            T.copy(mt_buffer[m_idx, bh, 0:DK, 0:DK], m_shared)
+            if fallback_mask[h_idx, bh]:
                 T.copy(h_fragment, hd_shared)
             T.copy(h_shared, h_fragment)
-            if fallback_mask[idx, bh]:
+            if fallback_mask[h_idx, bh]:
                 if state_v_first:
                     if transpose_m:
                         precise_gemm(hd_shared, m_shared, h_fragment, gemm_scratch, block_DV, DK, False, False, False, False)
@@ -439,18 +456,41 @@ def tilelang_correct_h0(
                         precise_gemm(m_shared, hd_shared, h_fragment, gemm_scratch, DK, block_DV, False, False, False, True)
 
         last_idx = seq_start_idx if reverse else seq_start_idx + num_iters - 1
-        if state_v_first:
-            T.copy(
-                h_fragment,
-                cp_h0[last_idx, bh, DV_start:DV_end, 0:DK],
-            )
-        else:
-            T.copy(
-                h_fragment,
-                cp_h0[last_idx, bh, 0:DK, DV_start:DV_end],
-            )
+        w_last = T.cast(out_slot[last_idx], "int32") if use_slots else last_idx
+        if w_last >= 0:
+            if state_v_first:
+                T.copy(h_fragment, cp_h0[w_last, bh, DV_start:DV_end, 0:DK])
+            else:
+                T.copy(h_fragment, cp_h0[w_last, bh, 0:DK, DV_start:DV_end])
 
-    if use_raw_h0:
+    # Without slots the sequence map doubles as the three unused pointers.
+    if use_slots:
+        slot_size = T.dynamic("slot_size")
+        output_rows = T.dynamic("output_rows")
+        seed_rows = T.dynamic("seed_rows")
+
+        @T.prim_func
+        def tilelang_correct_h0_kernel(
+            raw_h0: T.Tensor([seed_rows, H, DK, DV], dtype=res_dtype),
+            ht_buffer: T.Tensor(state_shape, dtype=h_buffer_dtype),
+            mt_buffer: T.Tensor([cp_batch_size, H, DK, DK], dtype=m_buffer_dtype),
+            fallback_mask: T.Tensor([cp_batch_size, H], dtype=mask_dtype),
+            seq_map_r2c: T.Tensor([raw_batch_size + 1], dtype=seqlen_dtype),
+            h_slot: T.Tensor([slot_size], dtype=seqlen_dtype),
+            m_slot: T.Tensor([slot_size], dtype=seqlen_dtype),
+            out_slot: T.Tensor([slot_size], dtype=seqlen_dtype),
+            cp_h0: T.Tensor([output_rows, H, DK, DV], dtype=res_dtype),
+        ):
+            with T.Kernel(
+                T.ceildiv(DV, block_DV) * H * raw_batch_size,
+                threads=256 if enable_aiu else 128,
+            ) as (bbhv,):
+                correct_body(
+                    bbhv, raw_h0, ht_buffer, mt_buffer, fallback_mask,
+                    seq_map_r2c, cp_h0, h_slot, m_slot, out_slot,
+                )
+
+    elif use_raw_h0:
 
         @T.prim_func
         def tilelang_correct_h0_kernel(
@@ -465,47 +505,9 @@ def tilelang_correct_h0(
                 T.ceildiv(DV, block_DV) * H * raw_batch_size,
                 threads=256 if enable_aiu else 128,
             ) as (bbhv,):
-                bbh, bv = (
-                    bbhv // T.ceildiv(DV, block_DV),
-                    bbhv % T.ceildiv(DV, block_DV),
-                )
-                bb, bh = bbh // H, bbh % H
-
-                seq_start_idx = T.alloc_var("int32")
-                seq_end_idx = T.alloc_var("int32")
-                num_iters = T.alloc_var("int32")
-                seq_start_idx = seq_map_r2c[bb]
-                seq_end_idx = seq_map_r2c[bb + 1]
-                num_iters = seq_end_idx - seq_start_idx
-
-                h_fragment = T.alloc_fragment(
-                    (block_DV, DK) if state_v_first else (DK, block_DV),
-                    dtype=accum_dtype,
-                )
-                if state_v_first:
-                    T.copy(
-                        raw_h0[bb, bh, bv * block_DV : (bv + 1) * block_DV, 0:DK],
-                        h_fragment,
-                    )
-                else:
-                    T.copy(
-                        raw_h0[bb, bh, 0:DK, bv * block_DV : (bv + 1) * block_DV],
-                        h_fragment,
-                    )
-
-                kernel_body(
-                    bb,
-                    bh,
-                    bv,
-                    seq_start_idx,
-                    seq_end_idx,
-                    num_iters,
-                    ht_buffer,
-                    mt_buffer,
-                    fallback_mask,
-                    seq_map_r2c,
-                    cp_h0,
-                    h_fragment,
+                correct_body(
+                    bbhv, raw_h0, ht_buffer, mt_buffer, fallback_mask,
+                    seq_map_r2c, cp_h0, seq_map_r2c, seq_map_r2c, seq_map_r2c,
                 )
 
     else:
@@ -522,38 +524,9 @@ def tilelang_correct_h0(
                 T.ceildiv(DV, block_DV) * H * raw_batch_size,
                 threads=256 if enable_aiu else 128,
             ) as (bbhv,):
-                bbh, bv = (
-                    bbhv // T.ceildiv(DV, block_DV),
-                    bbhv % T.ceildiv(DV, block_DV),
-                )
-                bb, bh = bbh // H, bbh % H
-
-                seq_start_idx = T.alloc_var("int32")
-                seq_end_idx = T.alloc_var("int32")
-                num_iters = T.alloc_var("int32")
-                seq_start_idx = seq_map_r2c[bb]
-                seq_end_idx = seq_map_r2c[bb + 1]
-                num_iters = seq_end_idx - seq_start_idx
-
-                h_fragment = T.alloc_fragment(
-                    (block_DV, DK) if state_v_first else (DK, block_DV),
-                    dtype=accum_dtype,
-                )
-                T.clear(h_fragment)
-
-                kernel_body(
-                    bb,
-                    bh,
-                    bv,
-                    seq_start_idx,
-                    seq_end_idx,
-                    num_iters,
-                    ht_buffer,
-                    mt_buffer,
-                    fallback_mask,
-                    seq_map_r2c,
-                    cp_h0,
-                    h_fragment,
+                correct_body(
+                    bbhv, cp_h0, ht_buffer, mt_buffer, fallback_mask,
+                    seq_map_r2c, cp_h0, seq_map_r2c, seq_map_r2c, seq_map_r2c,
                 )
 
     @T.macro
@@ -791,137 +764,145 @@ def tilelang_correct_h0(
     return kernel
 
 
-def correct_initial_states(
-    raw_h0: torch.Tensor
-    | None,  # [raw_batch_size, num_v_heads, k_head_dim, v_head_dim]
-    ht_buffer: torch.Tensor,  # [cp_batch_size, num_v_heads, k_head_dim, v_head_dim]
-    mt_buffer: torch.Tensor,  # [cp_batch_size, num_v_heads, k_head_dim, k_head_dim]
-    fallback_mask: torch.Tensor,  # [cp_batch_size, num_v_heads]
-    seq_map_r2c: torch.Tensor,  # [raw_batch_size + 1]
-    state_v_first: bool = False,
+def _correct_states(
+    raw_state: torch.Tensor | None,
+    h_buffer: torch.Tensor,
+    m_buffer: torch.Tensor,
+    fallback_mask: torch.Tensor | None,
+    seq_map_r2c: torch.Tensor,
+    state_v_first: bool,
+    reverse: bool,
+    *,
+    h_slot: torch.Tensor | None,
+    m_slot: torch.Tensor | None,
+    out_slot: torch.Tensor | None,
+    is_zigzag: bool,
 ):
-    cp_batch_size = fallback_mask.shape[0]
-    _, num_heads, dim_2, dim_3 = ht_buffer.shape
+    n_rows, num_heads, dim_2, dim_3 = h_buffer.shape
     if state_v_first:
         v_head_dim, k_head_dim = dim_2, dim_3
     else:
         k_head_dim, v_head_dim = dim_2, dim_3
     assert k_head_dim == v_head_dim == 128
+    assert m_buffer.shape == (n_rows, num_heads, k_head_dim, k_head_dim)
 
-    if raw_h0 is None:
-        res_dtype = torch.float32
-        use_raw_h0 = False
+    slots = (h_slot, m_slot, out_slot)
+    use_slots = any(slot is not None for slot in slots)
+    if use_slots:
+        if not all(slot is not None for slot in slots):
+            raise ValueError("h_slot, m_slot and out_slot must be supplied together")
+        for slot in slots:
+            assert slot.ndim == 1 and slot.shape == h_slot.shape
+            assert slot.dtype == seq_map_r2c.dtype and slot.device == h_buffer.device
+        # Zigzag owns two chunks per document; ordinary inter-CP needs one boundary.
+        output_rows = 2 * (seq_map_r2c.numel() - 1) if is_zigzag else 1
     else:
-        res_dtype = raw_h0.dtype
-        use_raw_h0 = True
+        output_rows = n_rows
 
-    tilelang_correct_h0_kernel = tilelang_correct_h0(
+    if (use_slots and raw_state is None and fallback_mask is None
+            and not state_v_first and h_buffer.dtype == m_buffer.dtype == torch.float32
+            and all(t.is_contiguous() for t in (h_buffer, m_buffer, seq_map_r2c, *slots))):
+        try:
+            from .slot_scan import scan_slots
+        except ModuleNotFoundError as exc:
+            if exc.name != "triton":
+                raise
+        else:
+            out = scan_slots(h_buffer, m_buffer, seq_map_r2c, *slots, output_rows, reverse)
+            return out if is_zigzag else out[0]
+
+    # Masks address physical h rows, including when h and M share a packed buffer.
+    if fallback_mask is None:
+        fallback_mask = torch.ones(
+            (n_rows, num_heads), dtype=torch.bool, device=h_buffer.device,
+        )
+    else:
+        assert fallback_mask.shape == (n_rows, num_heads)
+
+    use_raw_h0 = raw_state is not None
+    res_dtype = raw_state.dtype if use_raw_h0 else torch.float32
+    kernel = tilelang_correct_h0(
+        enable_aiu=reverse and should_enable_aiu(tilelang_correct_h0),
         H=num_heads,
         DK=k_head_dim,
         DV=v_head_dim,
         res_dtype=res_dtype,
         accum_dtype="float32",
-        h_buffer_dtype=ht_buffer.dtype,
-        m_buffer_dtype=mt_buffer.dtype,
+        h_buffer_dtype=h_buffer.dtype,
+        m_buffer_dtype=m_buffer.dtype,
         seqlen_dtype=seq_map_r2c.dtype,
         mask_dtype=fallback_mask.dtype,
         use_raw_h0=use_raw_h0,
         state_v_first=state_v_first,
+        reverse=reverse,
+        transpose_m=reverse,
+        use_slots=use_slots,
     )
-    cp_h0 = torch.empty(
-        (cp_batch_size, num_heads, v_head_dim, k_head_dim)
-        if state_v_first
-        else (cp_batch_size, num_heads, k_head_dim, v_head_dim),
-        dtype=res_dtype,
-        device=ht_buffer.device,
+    out = torch.empty(
+        (output_rows, num_heads, dim_2, dim_3),
+        dtype=res_dtype, device=h_buffer.device,
     )
-    if use_raw_h0:
-        tilelang_correct_h0_kernel(
-            raw_h0,
-            ht_buffer,
-            mt_buffer,
-            fallback_mask,
-            seq_map_r2c,
-            cp_h0,
-        )
-    else:
-        tilelang_correct_h0_kernel(
-            ht_buffer,
-            mt_buffer,
-            fallback_mask,
-            seq_map_r2c,
-            cp_h0,
-        )
+    args = [h_buffer, m_buffer, fallback_mask, seq_map_r2c]
+    if use_slots:
+        args.extend(slots)
+    args.append(out)
+    if use_raw_h0 or use_slots:
+        # The slot kernel ignores the seed when use_raw_h0 is false.
+        args.insert(0, raw_state if use_raw_h0 else out)
+    kernel(*args)
+    return out[0] if use_slots and not is_zigzag else out
 
-    return cp_h0
+
+def correct_initial_states(
+    raw_h0: torch.Tensor | None,  # [raw_batch_size, H, K, V] (or [.., V, K])
+    ht_buffer: torch.Tensor,  # [cp_batch_size, H, K, V] (or [.., V, K])
+    mt_buffer: torch.Tensor,  # [cp_batch_size, H, K, K]
+    fallback_mask: torch.Tensor | None,  # [cp_batch_size, H]; None means all True
+    seq_map_r2c: torch.Tensor,  # [raw_batch_size + 1]
+    state_v_first: bool = False,
+    *,
+    h_slot: torch.Tensor | None = None,
+    m_slot: torch.Tensor | None = None,
+    out_slot: torch.Tensor | None = None,
+    is_zigzag: bool = False,
+):
+    """Forward correction in sequence order, optionally through slot maps.
+
+    Supply all three maps together for indirect addressing. seq_map_r2c then
+    partitions logical scan positions; h_slot/m_slot map each position to a
+    physical input row, and out_slot maps it to an output row (-1 skips the write).
+    Slot scans return one boundary state without a batch dimension, or a batch
+    of two states per document when is_zigzag=True. Without slots, every input
+    row has an output row and the batch dimension is retained.
+    Maps share seq_map_r2c's dtype. fallback_mask always addresses physical h rows.
+    Every output row must be mapped exactly once.
+    """
+    return _correct_states(
+        raw_h0, ht_buffer, mt_buffer, fallback_mask, seq_map_r2c,
+        state_v_first=state_v_first, reverse=False,
+        h_slot=h_slot, m_slot=m_slot, out_slot=out_slot, is_zigzag=is_zigzag,
+    )
 
 
 def correct_terminal_states(
-    raw_dht: torch.Tensor
-    | None,  # [raw_batch_size, num_v_heads, k_head_dim, v_head_dim]
-    dht_buffer: torch.Tensor,  # [cp_batch_size, num_v_heads, k_head_dim, v_head_dim]
-    mt_buffer: torch.Tensor,  # [cp_batch_size, num_v_heads, k_head_dim, k_head_dim]
-    fallback_mask: torch.Tensor,  # [cp_batch_size, num_v_heads]
+    raw_dht: torch.Tensor | None,  # [raw_batch_size, H, K, V] (or [.., V, K])
+    dht_buffer: torch.Tensor,  # [cp_batch_size, H, K, V] (or [.., V, K])
+    mt_buffer: torch.Tensor,  # [cp_batch_size, H, K, K]
+    fallback_mask: torch.Tensor | None,  # [cp_batch_size, H]; None means all True
     seq_map_r2c: torch.Tensor,  # [raw_batch_size + 1]
     state_v_first: bool = False,
+    *,
+    h_slot: torch.Tensor | None = None,
+    m_slot: torch.Tensor | None = None,
+    out_slot: torch.Tensor | None = None,
+    is_zigzag: bool = False,
 ):
-    cp_batch_size = fallback_mask.shape[0]
-    _, num_heads, dim_2, dim_3 = dht_buffer.shape
-    if state_v_first:
-        v_head_dim, k_head_dim = dim_2, dim_3
-    else:
-        k_head_dim, v_head_dim = dim_2, dim_3
-    assert k_head_dim == v_head_dim == 128
-
-    if raw_dht is None:
-        res_dtype = torch.float32
-        use_raw_h0 = False
-    else:
-        res_dtype = raw_dht.dtype
-        use_raw_h0 = True
-
-    tilelang_correct_ht_kernel = tilelang_correct_h0(
-        H=num_heads,
-        DK=k_head_dim,
-        DV=v_head_dim,
-        res_dtype=res_dtype,
-        accum_dtype="float32",
-        h_buffer_dtype=dht_buffer.dtype,
-        m_buffer_dtype=mt_buffer.dtype,
-        seqlen_dtype=seq_map_r2c.dtype,
-        mask_dtype=fallback_mask.dtype,
-        use_raw_h0=use_raw_h0,
-        state_v_first=state_v_first,
-        reverse=True,
-        transpose_m=True,
-        enable_aiu=should_enable_aiu(tilelang_correct_h0),
+    """Reverse correction with transposed M; slots follow correct_initial_states."""
+    return _correct_states(
+        raw_dht, dht_buffer, mt_buffer, fallback_mask, seq_map_r2c,
+        state_v_first=state_v_first, reverse=True,
+        h_slot=h_slot, m_slot=m_slot, out_slot=out_slot, is_zigzag=is_zigzag,
     )
-    cp_dht = torch.empty(
-        (cp_batch_size, num_heads, v_head_dim, k_head_dim)
-        if state_v_first
-        else (cp_batch_size, num_heads, k_head_dim, v_head_dim),
-        dtype=res_dtype,
-        device=dht_buffer.device,
-    )
-    if use_raw_h0:
-        tilelang_correct_ht_kernel(
-            raw_dht,
-            dht_buffer,
-            mt_buffer,
-            fallback_mask,
-            seq_map_r2c,
-            cp_dht,
-        )
-    else:
-        tilelang_correct_ht_kernel(
-            dht_buffer,
-            mt_buffer,
-            fallback_mask,
-            seq_map_r2c,
-            cp_dht,
-        )
-
-    return cp_dht
 
 
 # ---------------------------------------------------------------------------
