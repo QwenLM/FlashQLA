@@ -25,6 +25,35 @@ from ref_context import ref_intra_context, ref_inter_context
 DEV = "cuda:0"
 
 
+@pytest.mark.gpu
+def test_intra_rejects_decreasing_offsets():
+    cu = torch.tensor([0, 65, 64], device=DEV, dtype=torch.int32)
+    with pytest.raises(ValueError, match="nondecreasing"):
+        build_cp_context(cu, enable_inter=False, num_v_heads=4, force_intra_cp=True)
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("force", [False, True])
+@pytest.mark.parametrize("prepared", [False, True])
+def test_mixed_empty_documents_follow_nonempty_split(force, prepared):
+    def build(offsets):
+        cu = torch.tensor(offsets, device=DEV, dtype=torch.int32)
+        kwargs = dict(num_v_heads=4, force_intra_cp=force)
+        if prepared:
+            prepare_varlen_metadata(cu, cu.cpu(), **kwargs)
+        return build_cp_context(cu, enable_inter=False, **kwargs)
+
+    ref = build([0, 16384, 16449])
+    ctx = build([0, 0, 16384, 16384, 16449, 16449])
+    assert ctx.is_intra == ref.is_intra
+    if force:
+        assert ctx.is_intra
+    if ctx.is_intra:
+        local = ctx.intra_cp_cu_seqlens
+        assert local.unique_consecutive().tolist() == ref.intra_cp_cu_seqlens.tolist()
+        assert local[ctx.seq_map_r2c.long()].tolist() == ctx.cu_seqlens.tolist()
+
+
 def _assert_intra(ctx, ref):
     assert ctx.intra_cp_cu_seqlens.tolist() == ref["cp_cu"]
     assert ctx.seq_map_r2c.tolist() == ref["r2c"]
@@ -132,6 +161,15 @@ def stub_group(monkeypatch):
         return group
 
     return make
+
+
+@pytest.mark.gpu
+def test_inter_empty_document_slots(stub_group):
+    cu = torch.tensor([0, 64, 64, 128, 128, 256], device=DEV, dtype=torch.int32)
+    # Only the empty document at 64 lies strictly inside a rank.
+    for rank, expected in enumerate(([0, 64, 64, 128], [0, 128])):
+        ctx = build_cp_context(cu, group=stub_group(2, rank), enable_intra=False)
+        assert ctx.cu_seqlens.tolist() == expected
 
 
 @pytest.mark.gpu

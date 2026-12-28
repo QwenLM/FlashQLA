@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import functools
 from dataclasses import dataclass
+from itertools import accumulate
 from typing import Any, TYPE_CHECKING
 from collections.abc import Callable
 
@@ -25,9 +26,10 @@ class PreparedVarlen:
     chunk_size: int
     chunk_offsets: torch.Tensor
     total_chunks: int
-    chunk_indices: torch.Tensor
+    chunk_indices: torch.Tensor | None
     cp_context: FlashQLACPContext | None = None
     chunk_counts: tuple[int, ...] = ()
+    bwd_layout: tuple[torch.Tensor, torch.Tensor] | None = None
 
 
 def _same_key(a: Any, b: Any) -> bool:
@@ -110,22 +112,37 @@ def prepare_lens(cu_seqlens: torch.LongTensor) -> torch.LongTensor:
     return torch.diff(cu_seqlens)
 
 
+def nonempty_bwd_layout(cu: torch.Tensor, cu_cpu: torch.Tensor, counts: list[int], chunk_size: int):
+    # Empty segments own no chunks. Dropping their boundaries keeps token and h offsets intact.
+    if 0 not in counts:
+        return None
+    active = torch.tensor([i for i, n in enumerate(counts) if n], dtype=torch.long, device="cpu")
+    compact_cpu = cu_cpu.unique_consecutive()
+    compact = copy_to_device(compact_cpu, cu.device, dtype=cu.dtype, non_blocking=True)
+    # Fused backward only reads chunk offsets, never the per-chunk index table.
+    offsets = list(accumulate((n for n in counts if n), initial=0))
+    compact._flash_qla_prepared_varlen = PreparedVarlen(
+        chunk_size=chunk_size,
+        chunk_offsets=copy_to_device(cu_cpu.new_tensor(offsets), cu.device, dtype=cu.dtype, non_blocking=True),
+        total_chunks=offsets[-1],
+        chunk_indices=None,
+    )
+    return compact, copy_to_device(active, cu.device, non_blocking=True)
+
+
 @tensor_cache
 def _fallback_prepare_chunk_indices(
     cu_seqlens: torch.LongTensor,
     chunk_size: int,
-) -> torch.LongTensor:
+):
     cu_seqlens_cpu = copy_to_host(cu_seqlens)
-    indices = torch.cat(
-        [
-            torch.arange(n)
-            for n in tilelang.cdiv(prepare_lens(cu_seqlens_cpu), chunk_size).tolist()
-        ]
-    )
     counts = tilelang.cdiv(prepare_lens(cu_seqlens_cpu), chunk_size)
+    chunk_counts = counts.tolist()
+    indices = torch.cat([torch.arange(n) for n in chunk_counts])
     seq_ids = torch.repeat_interleave(torch.arange(counts.numel()), counts)
     indices = torch.stack([seq_ids, indices], 1)
-    return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype)
+    layout = nonempty_bwd_layout(cu_seqlens, cu_seqlens_cpu, chunk_counts, chunk_size)
+    return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype), layout
 
 
 def _needs_ppu_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
@@ -210,15 +227,25 @@ def prepare_varlen_metadata(
         chunk_indices=copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype, non_blocking=True),
         cp_context=cp_context,
         chunk_counts=tuple(chunk_counts) if _needs_ppu_chunk_counts(cu_seqlens) else (),
+        bwd_layout=nonempty_bwd_layout(cu_seqlens, cu_seqlens_cpu, chunk_counts, CHUNK_SIZE),
     )
     return cu_seqlens
 
 
 def prepare_chunk_indices(cu_seqlens: torch.Tensor, chunk_size: int) -> torch.Tensor:
     prepared = getattr(cu_seqlens, "_flash_qla_prepared_varlen", None)
-    if prepared is not None and prepared.chunk_size == chunk_size:
+    if prepared is not None and prepared.chunk_size == chunk_size and prepared.chunk_indices is not None:
         return prepared.chunk_indices
-    return _fallback_prepare_chunk_indices(cu_seqlens, chunk_size)
+    return _fallback_prepare_chunk_indices(cu_seqlens, chunk_size)[0]
+
+
+def prepare_bwd_layout(cu, chunk_size):
+    if cu is None or cu.numel() <= 2:
+        return None
+    prepared = getattr(cu, "_flash_qla_prepared_varlen", None)
+    if prepared is not None and prepared.chunk_size == chunk_size:
+        return prepared.bwd_layout
+    return _fallback_prepare_chunk_indices(cu, chunk_size)[1]
 
 
 def prepare_chunk_layout(

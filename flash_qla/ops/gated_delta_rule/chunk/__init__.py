@@ -48,6 +48,7 @@ from .cp import (
 )
 
 from flash_qla.utils import input_guard
+from flash_qla.utils.index import prepare_bwd_layout
 
 
 def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
@@ -180,23 +181,32 @@ def chunk_gated_delta_rule_bwd(
         cp_cache=cp_cache,
     )
 
-    use_intra_layout = cp_context.is_intra
+    cu = cp_context.intra_cp_cu_seqlens if cp_context.is_intra else cp_context.cu_seqlens
     h, _, _ = fused_gdr_h(
         k=k, v=v, a=A, g=g, b=beta,
         initial_state=h0,
         output_final_state=False,
         output_h=True,
-        cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
+        cu_seqlens=cu,
         state_v_first=state_v_first,
     )
+    # Empty segments have no last chunk to prefetch. Only compact the state rows.
+    layout = cp_context.intra_bwd_layout if cp_context.is_intra else prepare_bwd_layout(cu, chunk_size)
+    bwd_cu, active = layout if layout is not None else (cu, None)
+    bwd_dht = dht.index_select(0, active) if active is not None and dht is not None else dht
     dq, dk, dv, dg, db, dh0 = fused_gdr_bwd(
         q=q, k=k, v=v, a=A, g=g, b=beta,
-        do=do, dht=dht, h=h, scale=scale,
-        cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
+        do=do, dht=bwd_dht, h=h, scale=scale,
+        cu_seqlens=bwd_cu,
         state_v_first=state_v_first,
         # Zigzag lacks the per-segment to per-document dh0 reduction.
         output_dh0=initial_state is not None and not cp_context.is_zigzag,
     )
+
+    if active is not None and dh0 is not None:
+        # An empty segment passes the terminal gradient through unchanged.
+        full = dht.clone() if dht is not None else dh0.new_zeros((len(cu) - 1, *dh0.shape[1:]))
+        dh0 = full.index_copy_(0, active, dh0)
 
     # CP dh0 post-process: intra remaps per-chunk dh0 back to per-raw-seq; inter zeroes
     # the first local seq's grad (it belongs to the previous card).
