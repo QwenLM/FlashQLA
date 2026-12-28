@@ -25,6 +25,7 @@ if is_ppu() and compute_version == "8.9":
 elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
+    from .hopper.group_l2norm import group_l2norm_bwd
     from .hopper.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
@@ -144,6 +145,29 @@ def chunk_gated_delta_rule_fwd(
     return g, A, o, h, final_state, cp_cache
 
 
+def _finish_qk_grad(y, rstd, grad):
+    heads = y.shape[-2]
+    if (
+        compute_version == "9.0"
+        and rstd is not None
+        and rstd.dtype == torch.float32
+        and y.shape[-1] == grad.shape[-1] == 128
+        and grad.shape[-2] in (2 * heads, 4 * heads)
+        and grad.dtype == y.dtype
+        and y.dtype in (torch.float16, torch.bfloat16)
+        and y.is_contiguous()
+        and grad.is_contiguous()
+        and rstd.is_contiguous()
+    ):
+        return group_l2norm_bwd(grad, y, rstd)
+
+    if heads < grad.shape[-2]:
+        grad = group_reduce_vector(grad, heads)
+    if rstd is not None:
+        grad = l2norm_bwd(y, rstd, grad).to(y)
+    return grad
+
+
 def chunk_gated_delta_rule_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -160,7 +184,10 @@ def chunk_gated_delta_rule_bwd(
     auto_cp: bool = True,
     cp_cache=None,
     cp_context=None,
+    *,
+    qk_rstd: tuple[torch.Tensor, torch.Tensor] | None = None,
 ):
+    """If qk_rstd is supplied, q/k are normalized and dq/dk include L2Norm backward."""
     if fused_gdr_bwd is None:
         raise NotImplementedError(
             "Backward pass is not implemented for this architecture."
@@ -206,10 +233,9 @@ def chunk_gated_delta_rule_bwd(
         if cp_context.is_inter and not cp_context.is_first_rank:
             dh0[0] = 0
 
-    Hg, H = k.shape[-2], v.shape[-2]
-    if Hg < H:
-        dq = group_reduce_vector(dq, Hg)
-        dk = group_reduce_vector(dk, Hg)
+    q_rstd, k_rstd = qk_rstd if qk_rstd is not None else (None, None)
+    dq = _finish_qk_grad(q, q_rstd, dq)
+    dk = _finish_qk_grad(k, k_rstd, dk)
     assert dg.dtype == torch.float32, "dg should be fp32"
     dg = chunk_local_cumsum(
         dg,
@@ -278,7 +304,6 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
         ctx.scale = scale
         ctx.state_v_first = state_v_first
         ctx.autocp = auto_cp
-        ctx.use_qk_l2norm_in_kernel = use_qk_l2norm_in_kernel
         ctx.cp_context = cp_context
         ctx.cp_cache = cp_cache
         return o.to(q.dtype), final_state
@@ -305,11 +330,8 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             auto_cp=ctx.autocp,
             cp_cache=ctx.cp_cache,
             cp_context=ctx.cp_context,
+            qk_rstd=(q_rstd, k_rstd) if q_rstd is not None else None,
         )
-
-        if ctx.use_qk_l2norm_in_kernel:
-            dq = l2norm_bwd(q, q_rstd, dq)
-            dk = l2norm_bwd(k, k_rstd, dk)
 
         return (
             dq.to(q),
