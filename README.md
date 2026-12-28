@@ -29,7 +29,7 @@ Key features:
 
 Requirements:
 
-- SM90, SM100, SM103, SM120 or SM121
+- M890P ([Zhenwu-M890P](./docs/Userguide_Zhenwu-M890P.md)), SM90, SM100, SM103, SM120 or SM121
 - CUDA 12.8 or above (CUDA 13.0 or above for SM121)
 - PyTorch 2.8 or above
 
@@ -175,6 +175,11 @@ pip install flash_linear_attention==0.5.0
 torchrun --nproc_per_node=8 benchmark/bench_gated_delta_rule_cp.py --mode infer
 torchrun --nproc_per_node=8 benchmark/bench_gated_delta_rule_cp.py --mode train
 ```
+
+### Zhenwu M890P
+
+FlashQLA also supports the T-Head Zhenwu M890P PPU.
+See [docs/Userguide_Zhenwu-M890P.md](./docs/Userguide_Zhenwu-M890P.md) for the backend, performance and reproduction steps.
 
 ## Acknowledge
 

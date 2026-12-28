@@ -834,10 +834,29 @@ def tilelang_fused_chunk_gdr_fwd(
                             if seq_split_idx + j_s < seq_end_idx:
                                 o[batch_idx, seq_split_idx + j_s, bh, DV_start + j_v] = \
                                     o_shared[j_s, j_v]
-                        if bb == batch_size - 1:
-                            for j_s, j_v in T.Parallel(block_S, block_DV):
-                                if seq_end_idx + j_s < num_tokens:
-                                    o[batch_idx, seq_end_idx + j_s, bh, DV_start + j_v] = 0
+
+                    # Clear the full padding tail, not just the last chunk's remaining rows.
+                    # Bulk-store a zeroed smem tile via TMA; one instruction per chunk
+                    # keeps the single store warp from becoming issue-bound. The
+                    # remainder rows are stored from the same zeroed tile: a broadcast
+                    # constant fp16 store vectorizes to 256-bit, which the sm100
+                    # codegen cannot lower (pack_float16x4 expects __half).
+                    if store_o and is_varlen and bb == batch_size - 1:
+                        tail_rows = T.alloc_var("int32")
+                        tail_rows = (num_tokens - seq_end_idx) % block_S
+                        T.clear(o_shared)
+                        T.fence_proxy_async()
+                        for i_p in T.serial((num_tokens - seq_end_idx) // block_S):
+                            T.tma_copy(
+                                o_shared,
+                                o[batch_idx, seq_end_idx + i_p * block_S : seq_end_idx + (i_p + 1) * block_S, bh, DV_start:DV_end],
+                            )
+                        T.tma_store_arrive()
+                        T.tma_store_wait(0, False)
+                        for j_s, j_v8 in T.Parallel(tail_rows, block_DV // 8):
+                            for j_v in T.vectorized(8):
+                                o[batch_idx, seq_end_idx + (num_tokens - seq_end_idx) // block_S * block_S + j_s, bh, DV_start + j_v8 * 8 + j_v] = \
+                                    o_shared[j_s, j_v8 * 8 + j_v]
 
     return tilelang_fused_chunk_gdr_fwd_kernel
 
@@ -882,7 +901,7 @@ def fused_gdr_fwd(
     else:
         real_batch_size = len(cu_seqlens) - 1
         chunk_offsets, num_chunks = prepare_chunk_offsets(cu_seqlens, chunk_size)
-        has_incomplete_tile = num_chunks * chunk_size != num_tokens
+        has_incomplete_tile = True
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
         num_chunks = num_chunks if output_h else 0
         seqlen_dtype = cu_seqlens.dtype

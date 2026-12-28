@@ -32,6 +32,8 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from gdr_common import (
     RTOL,  # noqa: F401  (re-exported so a debug run can print the tolerance)
     REF_DTYPE,
+    DATA_DTYPES,
+    DATA_DTYPE_IDS,
     CHUNK_SIZE,
     make_inputs,
     assert_relative,
@@ -126,7 +128,7 @@ def _reference(q, k, v, g, beta, h0_ref, cu_g, scale, use_dht):
     return dict(o=o_r, s=s_r, dq=dq, dk=dk, dv=dv, db=db, dg=dg, dh0=dh0)
 
 
-def _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group):
+def _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group):
     cu_list, _, Hk, Hv, g_scale, use_h0, use_dht, long_memory = cfg
     T = cu_list[-1]
 
@@ -134,7 +136,7 @@ def _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group):
     (q, k, v, g, beta, _do, h0_ref, _dhtr, h0_qla, _dhtq, cu_g, scale) = make_inputs(
         1, T, Hk, Hv, varlen=True, cu_seqlens_list=cu_list,
         use_h0=use_h0, state_v_first=state_v_first,
-        long_memory=long_memory,
+        dtype=dtype, long_memory=long_memory,
     )
     g = g * g_scale
     ref = _reference(q, k, v, g, beta, h0_ref, cu_g, scale, use_dht)
@@ -191,10 +193,10 @@ def _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group):
                 assert_relative(_fix(h0_leaf.grad[si]), ref["dh0"][gs], f"{tag} dh0[{gs}]")
 
 
-def _cp_worker(rank, world_size, enable_intra, cfg, state_v_first, port):
+def _cp_worker(rank, world_size, enable_intra, cfg, dtype, state_v_first, port):
     try:
         group = _init_distributed(rank, world_size, port)
-        _run_and_check(rank, world_size, enable_intra, cfg, state_v_first, group)
+        _run_and_check(rank, world_size, enable_intra, cfg, dtype, state_v_first, group)
     finally:
         _cleanup_distributed()
 
@@ -207,16 +209,17 @@ def _cp_worker(rank, world_size, enable_intra, cfg, state_v_first, port):
     "cu_list, world_size, num_k_heads, num_v_heads, g_scale, use_h0, use_dht, long_memory", CONFIGS,
 )
 @pytest.mark.parametrize("enable_intra", MODES)
+@pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
 @pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
 def test_cp(cu_list, world_size, num_k_heads, num_v_heads, g_scale, use_h0, use_dht,
-            long_memory, enable_intra, state_v_first):
+            long_memory, enable_intra, dtype, state_v_first):
     if torch.cuda.device_count() < world_size:
         pytest.skip(f"needs >= {world_size} GPUs, found {torch.cuda.device_count()}")
 
     cfg = (cu_list, world_size, num_k_heads, num_v_heads, g_scale, use_h0, use_dht, long_memory)
     mp.start_processes(
         _cp_worker,
-        args=(world_size, enable_intra, cfg, state_v_first, _free_port()),
+        args=(world_size, enable_intra, cfg, dtype, state_v_first, _free_port()),
         nprocs=world_size,
         join=True,
         start_method="spawn",

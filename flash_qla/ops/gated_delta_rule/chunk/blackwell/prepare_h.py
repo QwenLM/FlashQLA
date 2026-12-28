@@ -762,7 +762,7 @@ def fused_gdr_h(
     else:
         real_batch_size = len(cu_seqlens) - 1
         chunk_offsets, num_chunks = prepare_chunk_offsets(cu_seqlens, chunk_size)
-        has_incomplete_tile = num_chunks * chunk_size != num_tokens
+        has_incomplete_tile = True
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
         num_chunks = num_chunks if output_h else 0
         is_varlen = True

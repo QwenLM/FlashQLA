@@ -23,6 +23,7 @@ import torch
 GPU_AVAILABLE = torch.cuda.is_available()
 
 _COMPUTE_VERSION_TO_ARCH = {
+    "8.9": "M890P",
     "9.0": "SM90",
     "10.0": "SM100",
     "10.3": "SM103",
@@ -40,6 +41,17 @@ def detect_arch() -> str | None:
 
         cv = tilelang.contrib.nvcc.get_target_compute_version()
     except Exception:
+        # PPU: nvcc raises; hgcc reports ppu_15 (M890P). The hgcc probe exists
+        # only on PPU builds; otherwise keep the original None result.
+        try:
+            import tilelang
+            if not hasattr(tilelang.contrib, "hgcc"):
+                return None
+            cv = {"1.5": "8.9"}.get(tilelang.contrib.hgcc.get_target_compute_version())
+        except Exception:
+            return None
+    # NVIDIA Ada also reports 8.9; only Zhenwu M890P maps to the M890P tag.
+    if cv == "8.9" and torch.cuda.get_device_name(0) != "ZW-M890P":
         return None
     return _COMPUTE_VERSION_TO_ARCH.get(cv)
 
@@ -47,6 +59,7 @@ def detect_arch() -> str | None:
 ARCH = detect_arch()
 
 ARCH_CAPS: dict[str, dict] = {
+    "M890P": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM90": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM100": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
     "SM103": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),

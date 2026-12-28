@@ -257,10 +257,9 @@ def naive_bwd(d: dict, ctx, scale: float, fwd: NaiveFwd, *, do: torch.Tensor,
     dq, dk, dv, dg, db, dh0 = fused_gdr_bwd(
         q=q, k=k, v=v, a=a, g=g_c, b=beta, do=do, dht=cp_dht, h=h,
         scale=scale, cu_seqlens=cp_cu, state_v_first=state_v_first,
+        output_dh0=initial_state is not None,
     )
-    if dh0 is None or initial_state is None:
-        dh0 = None
-    else:
+    if dh0 is not None:
         dh0 = dh0[ctx.seq_map_r2c[:-1].long()]
         if not ctx.is_first_rank:
             dh0[0] = 0

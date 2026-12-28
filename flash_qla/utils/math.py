@@ -31,7 +31,7 @@ def l2norm_fwd(
     torch._dynamo.mark_dynamic(x, 0)
     y, rstd = l2norm_fwd_compiled(x, eps, dim)
     y = y.view(raw_shape)
-    rstd = rstd.view(*raw_shape[:-1])
+    rstd = rstd.view(raw_shape[:-1])
     return y, rstd
 
 

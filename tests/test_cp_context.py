@@ -17,6 +17,7 @@ from flash_qla.ops.gated_delta_rule.chunk.cp.context import (
     _calc_inter_cp_seqs_zigzag,
 )
 from flash_qla.ops.gated_delta_rule.chunk.cp.comm import pack_hm, pack_states, unpack_hm
+from flash_qla.utils.index import prepare_chunk_indices, prepare_chunk_offsets, prepare_varlen_metadata
 
 from ref_context import ref_intra_context, ref_inter_context
 
@@ -171,9 +172,11 @@ def test_inter_intra_matches_both_refs(stub_group, world_size):
 # (h, M) pack & unpack
 # ===========================================================================
 _HM_DTYPES = [
-    (torch.bfloat16, torch.bfloat16),   # fwd, pure inter: `ht` / `mt`, both k.dtype
+    (torch.bfloat16, torch.bfloat16),   # fwd, pure inter: `ht` / `mt`, both k.dtype (bf16)
+    (torch.float16, torch.float16),     # fwd, pure inter: `ht` / `mt`, both k.dtype (fp16)
     (torch.float32, torch.float32),     # fwd+bwd, inter+intra: aggregate outputs
     (torch.float32, torch.bfloat16),    # bwd, pure inter: fp32 `dh` + bf16 `mt`
+    (torch.float32, torch.float16),     # bwd, pure inter: fp32 `dh` + fp16 `mt`
 ]
 
 
@@ -241,3 +244,65 @@ def test_zigzag_fold_slots_on_cpu(world_size, dtype):
         assert owned.sum().item() == local.numel()
         local[ctx.fold_out_slot[owned].long()] = expected_h[owned]
         assert torch.equal(local, h_by_rank[rank])
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("tokens", [256, 8192])
+def test_prepared_auto_cp_uses_host_lengths(tokens):
+    cu_cpu = torch.tensor([0, tokens], dtype=torch.int32)
+    cu = cu_cpu.to(DEV)
+    expected = build_cp_context(cu.clone(), enable_inter=False, num_v_heads=4)
+    mode = torch.cuda.get_sync_debug_mode()
+    try:
+        torch.cuda.set_sync_debug_mode("error")
+        prepare_varlen_metadata(cu, cu_cpu, num_v_heads=4)
+        actual = build_cp_context(cu, enable_inter=False, num_v_heads=4)
+        if actual.is_intra:
+            offsets, total = prepare_chunk_offsets(actual.intra_cp_cu_seqlens, CHUNK_SIZE)
+            indices = prepare_chunk_indices(actual.intra_cp_cu_seqlens, CHUNK_SIZE)
+            assert total == tokens // CHUNK_SIZE
+    finally:
+        torch.cuda.set_sync_debug_mode(mode)
+    assert actual.is_intra == expected.is_intra
+    if actual.is_intra:
+        torch.testing.assert_close(actual.intra_cp_cu_seqlens, expected.intra_cp_cu_seqlens)
+        torch.testing.assert_close(offsets, prepare_chunk_offsets(expected.intra_cp_cu_seqlens, CHUNK_SIZE)[0])
+        torch.testing.assert_close(indices, prepare_chunk_indices(expected.intra_cp_cu_seqlens, CHUNK_SIZE))
+
+
+@pytest.mark.gpu
+@pytest.mark.parametrize("varlen", [False, True], ids=["dense", "varlen"])
+def test_auto_cp_decision(varlen):
+    """Auto intra-CP splits small-H long training sequences, skips large-H short
+    inference sequences, and always splits when force_intra_cp=True."""
+    from flash_qla.ops.gated_delta_rule.chunk import _auto_intra_cp_context
+
+    def cu_for(T):
+        return torch.tensor([0, T], dtype=torch.int32, device=DEV) if varlen else None
+
+    # H=4, long single seq: under-fills the device -> auto CP on.
+    T = 16384
+    k4 = torch.randn(1, T, 4, 128, dtype=torch.bfloat16, device=DEV)
+    v4 = torch.randn(1, T, 4, 128, dtype=torch.bfloat16, device=DEV)
+    ctx = _auto_intra_cp_context(
+        k4, v4, cu_for(T), auto_cp=True, is_train=True, force_intra_cp=False,
+    )
+    assert ctx.is_intra and not ctx.is_inter
+
+    # H=32, short single seq inference: natural parallelism saturates -> auto CP off.
+    T = 2048
+    k32 = torch.randn(1, T, 32, 128, dtype=torch.bfloat16, device=DEV)
+    v32 = torch.randn(1, T, 32, 128, dtype=torch.bfloat16, device=DEV)
+    ctx = _auto_intra_cp_context(
+        k32, v32, cu_for(T), auto_cp=True, is_train=False, force_intra_cp=False,
+    )
+    assert not ctx.is_intra and not ctx.is_inter
+
+    # Forcing splits regardless of the model verdict.
+    T = 16384
+    k32 = torch.randn(1, T, 32, 128, dtype=torch.bfloat16, device=DEV)
+    v32 = torch.randn(1, T, 32, 128, dtype=torch.bfloat16, device=DEV)
+    ctx = _auto_intra_cp_context(
+        k32, v32, cu_for(T), auto_cp=True, is_train=True, force_intra_cp=True,
+    )
+    assert ctx.is_intra and not ctx.is_inter

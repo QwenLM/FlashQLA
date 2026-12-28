@@ -2,10 +2,11 @@
 # Licensed under The MIT License [see LICENSE for details]
 
 import torch
-import tilelang
 
-from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets
+from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compute_version as _compute_version, is_ppu
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
+
+compute_version = _compute_version()
 
 # `aggregate_card_state` is only needed by combined inter+intra CP. SM90/SM100/SM103
 # use a dedicated forward h/M aggregation kernel
@@ -14,26 +15,33 @@ from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-if tilelang.contrib.nvcc.get_target_compute_version() == "9.0":
+if is_ppu() and compute_version == "8.9":
+    # For ZW-M890 series
+    from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
+    from .ppu import fused_gdr_dh, aggregate_card_state
+    CHUNK_SIZE = 64
+    _CP_SUPPORTS_SLOT_SCAN = False  # ppu correct kernels take the fallback_mask/seq_map interface
+elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .hopper.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
-elif tilelang.contrib.nvcc.get_target_compute_version() in ["10.0", "10.3"]:
+elif compute_version in ["10.0", "10.3"]:
     from .blackwell import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .blackwell import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
-elif tilelang.contrib.nvcc.get_target_compute_version() in ["12.0", "12.1"]:
+elif compute_version in ["12.0", "12.1"]:
     from .blackwell_sm120 import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .blackwell_sm120 import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell_sm120.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 32
     _CP_SUPPORTS_SLOT_SCAN = False
 else:
-    raise ValueError(f"FlashQLA now support sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {tilelang.contrib.nvcc.get_target_compute_version()}")
+    raise ValueError(f"FlashQLA now support m890p, sm90, sm100, sm103, sm120 and sm121 only. Found compute version: {compute_version}")
 from .cp import (
     build_cp_context, cp_preprocess_fwd, cp_preprocess_bwd, FlashQLACPContext,
     _create_cu_seqlens,
@@ -80,6 +88,12 @@ def chunk_gated_delta_rule_fwd(
     cp_context: FlashQLACPContext | None = None,
     is_train: bool | None = None,
 ):
+    """Run a standalone GDN forward pass.
+
+    By default, infer the AutoCP policy from `enable_fwd_cp_cache`.
+    Either `is_train=True` or requesting a CP cache enables bidirectional
+    intra-card warmup.
+    """
     if is_train is None:
         is_train = bool(enable_fwd_cp_cache)
 
@@ -104,6 +118,7 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         state_v_first=state_v_first,
         enable_fwd_cp_cache=enable_fwd_cp_cache,
+        is_train=is_train,
     )
     # Both standalone intra and combined inter+intra run the main kernel over the
     # local intra-chunk partition; inter (and degenerate inter+intra) use the raw
@@ -179,18 +194,13 @@ def chunk_gated_delta_rule_bwd(
         do=do, dht=dht, h=h, scale=scale,
         cu_seqlens=cp_context.intra_cp_cu_seqlens if use_intra_layout else cp_context.cu_seqlens,
         state_v_first=state_v_first,
+        # Zigzag lacks the per-segment to per-document dh0 reduction.
+        output_dh0=initial_state is not None and not cp_context.is_zigzag,
     )
 
     # CP dh0 post-process: intra remaps per-chunk dh0 back to per-raw-seq; inter zeroes
     # the first local seq's grad (it belongs to the previous card).
-    if dh0 is None or initial_state is None:
-        dh0 = None
-    elif cp_context.is_zigzag:
-        # zigzag fwd seeds the per-document fold with initial_state, but the per-segment
-        # (n_local) -> per-doc initial-state gradient reduction is not implemented; these
-        # GDN layers train with h0=None, so drop it rather than return a mismatched grad.
-        dh0 = None
-    else:
+    if dh0 is not None:
         if cp_context.is_intra:
             dh0 = dh0[cp_context.seq_map_r2c[:-1].long()]
         if cp_context.is_inter and not cp_context.is_first_rank:
@@ -339,6 +349,7 @@ def chunk_gated_delta_rule(
     enable_fwd_cp_cache: bool = True,
     cp_context=None,
     force_intra_cp: bool = False,
+    is_train: bool | None = None,
 ):
     r"""
     Args:
@@ -383,6 +394,14 @@ def chunk_gated_delta_rule(
             Whether to bypass the intra-card CP decision and always split. Ignored when
             `auto_cp=False` (which disables intra CP outright) or when an explicit
             `cp_context` is passed. Intended for tests and profiling. Default: `False`.
+        is_train (Optional[bool]):
+            Set to `True` to use the training AutoCP policy and bidirectional
+            intra-card warmup even when the forward CP cache is disabled.
+            Caching still requires bidirectional warmup with `is_train=False`.
+            By default, infer training when gradients are enabled and at least one
+            input requires grad. Pass `is_train=self.training` inside a checkpointed
+            module so the no-grad forward and replay use the same policy.
+            Explicit or precomputed CP contexts keep their partitions.
 
     Returns:
         o (torch.Tensor):
@@ -452,11 +471,13 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    is_train = torch.is_grad_enabled() and any(
+    needs_backward = torch.is_grad_enabled() and any(
         t is not None and t.requires_grad
         for t in (q, k, v, g, beta, initial_state)
     )
-    enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and is_train
+    if is_train is None:
+        is_train = needs_backward
+    enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and needs_backward
 
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
         q,
