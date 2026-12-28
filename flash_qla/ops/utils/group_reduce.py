@@ -5,6 +5,8 @@ import torch
 import tilelang
 import tilelang.language as T
 
+from flash_qla.utils import is_ppu
+
 
 @tilelang.jit(
     # out_idx=[-1],
@@ -15,7 +17,7 @@ def tilelang_group_reduce_vector(
     DK,
     accum_dtype,
     qkva_dtype,
-    block_size: int = 16,
+    block_size: int = 8 if is_ppu() else 16,
 ):
     batch_size = T.dynamic("batch_size")
     num_tokens = T.dynamic("num_tokens")
@@ -39,7 +41,7 @@ def tilelang_group_reduce_vector(
             for i in T.serial(group_size):
                 # Predicated direct accumulation avoids OOB zero-fill broadcasts
                 # (which trigger a TileLang sm100 pack_float16x4(__half) bug on
-                # fp16 256-bit T.copy) while preserving 256-bit global loads/stores
+                # fp16 256-bit T.copy) while preserving vectorized global loads/stores
                 # and avoiding any shared-memory staging.
                 for j, k in T.Parallel(block_size, DK):
                     if bt * block_size + j < num_tokens:
