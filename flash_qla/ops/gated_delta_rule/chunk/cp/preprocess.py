@@ -243,6 +243,7 @@ def cp_preprocess_fwd(
     initial_state: torch.Tensor | None,
     state_v_first: bool,
     enable_fwd_cp_cache: bool,
+    is_train: bool = False,
 ):
     from flash_qla.ops.gated_delta_rule.chunk import (
         fused_gdr_h, correct_initial_states, aggregate_card_state,
@@ -302,7 +303,8 @@ def cp_preprocess_fwd(
     if is_intra:
         cp_cu = cp_context.intra_cp_cu_seqlens
         seq_map_r2c = cp_context.seq_map_r2c
-        if enable_fwd_cp_cache or is_inter:
+        # Checkpoint replay needs the same warmup even when the first pass saves nothing.
+        if enable_fwd_cp_cache or is_inter or is_train:
             num_warmup, num_warmup_bwd, fallback, fallback_bwd = get_warmup_chunks_bidi(
                 g=g, cu_seqlens=cp_cu, ht_mask_fwd=cp_context.ht_mask,
                 ht_mask_bwd=cp_context.ht_mask_bwd, chunk_size=chunk_size,

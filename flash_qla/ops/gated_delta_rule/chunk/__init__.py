@@ -88,6 +88,12 @@ def chunk_gated_delta_rule_fwd(
     cp_context: FlashQLACPContext | None = None,
     is_train: bool | None = None,
 ):
+    """Run a standalone GDN forward pass.
+
+    By default, infer the AutoCP policy from `enable_fwd_cp_cache`.
+    Either `is_train=True` or requesting a CP cache enables bidirectional
+    intra-card warmup.
+    """
     if is_train is None:
         is_train = bool(enable_fwd_cp_cache)
 
@@ -112,6 +118,7 @@ def chunk_gated_delta_rule_fwd(
         initial_state=initial_state,
         state_v_first=state_v_first,
         enable_fwd_cp_cache=enable_fwd_cp_cache,
+        is_train=is_train,
     )
     # Both standalone intra and combined inter+intra run the main kernel over the
     # local intra-chunk partition; inter (and degenerate inter+intra) use the raw
@@ -342,6 +349,7 @@ def chunk_gated_delta_rule(
     enable_fwd_cp_cache: bool = True,
     cp_context=None,
     force_intra_cp: bool = False,
+    is_train: bool | None = None,
 ):
     r"""
     Args:
@@ -386,6 +394,14 @@ def chunk_gated_delta_rule(
             Whether to bypass the intra-card CP decision and always split. Ignored when
             `auto_cp=False` (which disables intra CP outright) or when an explicit
             `cp_context` is passed. Intended for tests and profiling. Default: `False`.
+        is_train (Optional[bool]):
+            Set to `True` to use the training AutoCP policy and bidirectional
+            intra-card warmup even when the forward CP cache is disabled.
+            Caching still requires bidirectional warmup with `is_train=False`.
+            By default, infer training when gradients are enabled and at least one
+            input requires grad. Pass `is_train=self.training` inside a checkpointed
+            module so the no-grad forward and replay use the same policy.
+            Explicit or precomputed CP contexts keep their partitions.
 
     Returns:
         o (torch.Tensor):
@@ -455,11 +471,13 @@ def chunk_gated_delta_rule(
     if scale is None:
         scale = k.shape[-1] ** -0.5
 
-    is_train = torch.is_grad_enabled() and any(
+    needs_backward = torch.is_grad_enabled() and any(
         t is not None and t.requires_grad
         for t in (q, k, v, g, beta, initial_state)
     )
-    enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and is_train
+    if is_train is None:
+        is_train = needs_backward
+    enable_fwd_cp_cache = bool(enable_fwd_cp_cache) and needs_backward
 
     o, final_state = ChunkGatedDeltaRuleFunction.apply(
         q,
