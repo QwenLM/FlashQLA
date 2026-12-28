@@ -8,11 +8,13 @@
 #   - tilelang_correct_h0 takes separate h/m buffer dtypes (the bwd scan
 #     buffers are fp32 dh + bf16 M in production).
 
-import torch
+import os
+from functools import lru_cache
+
 import tilelang
 import tilelang.language as T
+import torch
 
-from .slot_scan import scan_slots
 from .utils import should_enable_aiu
 
 
@@ -295,6 +297,10 @@ def get_warmup_chunks_bidi(
     return num_warmup_h, num_warmup_bwd, fallback_fwd, fallback_bwd
 
 
+# Applies only to contiguous, unmasked, zero-seed FP32 inter-CP slots.
+SLOT_PRECISION = os.environ.get("FLASH_QLA_PPU_SLOT_PRECISION", "fp32").lower()
+
+
 @tilelang.jit()
 def tilelang_correct_h0(
     H,
@@ -316,6 +322,7 @@ def tilelang_correct_h0(
     store_inter_h: bool = False,
     compute_m: bool = False,
     use_slots: bool = False,
+    precision: str | None = None,
 ):
     cp_batch_size = T.dynamic("cp_batch_size")
     raw_batch_size = T.dynamic("raw_batch_size")
@@ -464,18 +471,209 @@ def tilelang_correct_h0(
             else:
                 T.copy(h_fragment, cp_h0[w_last, bh, 0:DK, DV_start:DV_end])
 
+    # Only the contiguous, zero-seed FP32 slot path omits the mask.
+    register_scan = use_slots and mask_dtype is None
+    if precision is None:
+        precision = SLOT_PRECISION if register_scan else "bf16x3"
+    if not register_scan and precision != "bf16x3":
+        raise ValueError("Precision selection requires the FP32 register slot path")
+    if precision not in ("bf16x3", "tf32x3", "fp32"):
+        raise ValueError(f"Unsupported slot precision: {precision}")
+    use_bf16 = precision == "bf16x3"
+    tf32 = precision == "tf32x3"
+    operand = "bfloat16" if use_bf16 else "float32"
+    mma_type = "bf16" if use_bf16 else ("tf32" if tf32 else "fp32")
+    mma_shape = "m16n16k16" if use_bf16 else "m16n16k8"
+    stride = 8 if use_bf16 else 4
+    # Fit both split operands or one full-width FP32 state in shared memory.
+    tiles = 8 if precision == "fp32" else 4
+    if register_scan:
+        assert DK == DV == 128 and not state_v_first and not use_raw_h0
+        assert h_buffer_dtype == m_buffer_dtype == res_dtype == torch.float32
+        assert reverse == transpose_m and not enable_aiu
+        assert store_intra_h0 and not store_inter_h and not compute_m
+
+    @T.macro
+    def mma_panel(left, right, acc, tile):
+        for k in T.unroll(2):
+            T.ptx_mma(
+                "float32",
+                mma_shape,
+                "row",
+                "col",
+                mma_type,
+                mma_type,
+                "fp32",
+                left.data,
+                k * stride,
+                right.data,
+                k * stride,
+                acc.data,
+                tile * 8,
+                T.bool(False),
+            )
+
+    @T.macro
+    def split_tf32(x, high, low, q):
+        # Round finite inputs to TF32 (nearest, ties away from zero) before
+        # subtracting the high part. MMA alone cannot form the residual.
+        bits = T.reinterpret(x, dtype="uint32")
+        high[q] = T.reinterpret((bits + T.uint32(4096)) & T.uint32(0xffffe000), dtype="float32")
+        rem = T.reinterpret(x - high[q], dtype="uint32")
+        low[q] = T.reinterpret((rem + T.uint32(4096)) & T.uint32(0xffffe000), dtype="float32")
+
+    @T.macro
+    def register_body(pid, doc, h, m, seq, h_slot, m_slot, out_slot, out):
+        tid = T.get_thread_binding()
+        warp = tid // 32
+        lane = tid % 32
+        head = pid // (8 // tiles)
+        v = pid % (8 // tiles) * tiles * 16
+        start = T.cast(seq[doc], "int32")
+        end = T.cast(seq[doc + 1], "int32")
+        count = T.alloc_var("int32")
+        count = end - start
+        first = end - 1 if reverse else start
+        step = -1 if reverse else 1
+        # Exclusive scan: the last requested output needs only the
+        # preceding updates, including in the reverse direction.
+        while count > 1 and out_slot[first + step * (count - 1)] < 0:
+            count = count - 1
+        # Accumulate S transposed. The K=8 MMA needs a different lane layout
+        # from BF16, so exchange the FP32 state before reading A fragments.
+        state = T.alloc_local((tiles * 8,), "float32")
+        ah = T.alloc_local((tiles * 8,), operand)
+        al = T.alloc_local((tiles * 8,), operand)
+        exchange = T.alloc_shared((tiles, 2 if use_bf16 or tf32 else 1, 8, 32, 8), operand)
+        bh = T.alloc_local((2 * stride,), operand)
+        bl = T.alloc_local((2 * stride,), operand)
+        hi = T.alloc_local((2 * stride,), operand)
+        lo = T.alloc_local((2 * stride,), operand)
+        if count > 0:
+            for u in T.unroll(tiles):
+                for j in T.unroll(8):
+                    r = v + u * 16 + lane // 4 + j // 2 % 2 * 8
+                    c = warp * 16 + lane % 4 * 2 + j % 2 + j // 4 * 8
+                    state[u * 8 + j] = h[h_slot[first], head, c, r]
+                    if out_slot[first] >= 0:
+                        out[out_slot[first], head, c, r] = 0.0
+            for i in T.serial(1, count - 1):
+                pos = first + step * i
+                if use_bf16:
+                    for u in T.unroll(tiles):
+                        for j in T.unroll(8):
+                            x = state[u * 8 + j]
+                            ah[u * 8 + j] = T.cast(x, "bfloat16")
+                            al[u * 8 + j] = T.cast(
+                                x - T.cast(ah[u * 8 + j], "float32"), "bfloat16"
+                            )
+                T.sync_threads()
+                for u in T.unroll(tiles):
+                    if use_bf16:
+                        for j in T.vectorized(8):
+                            exchange[u, 0, warp, lane, j] = ah[u * 8 + j]
+                            exchange[u, 1, warp, lane, j] = al[u * 8 + j]
+                    else:
+                        for j in T.unroll(8):
+                            # Scatter C fragments into 32-lane rows for conflict-free
+                            # K=8 A loads by each of the eight consumer warps.
+                            dst = (
+                                (j // 2 * 2 + lane % 4 // 2) * 32
+                                + lane // 4 * 4 + lane % 2 * 2 + j % 2
+                            )
+                            if tf32:
+                                split_tf32(state[u * 8 + j], ah, al, u * 8 + j)
+                                exchange[u, 0, warp, dst // 8, dst % 8] = ah[u * 8 + j]
+                                exchange[u, 1, warp, dst // 8, dst % 8] = al[u * 8 + j]
+                            else:
+                                exchange[u, 0, warp, dst // 8, dst % 8] = state[u * 8 + j]
+                    for j in T.unroll(8):
+                        r = v + u * 16 + lane // 4 + j // 2 % 2 * 8
+                        c = warp * 16 + lane % 4 * 2 + j % 2 + j // 4 * 8
+                        if out_slot[pos] >= 0:
+                            out[out_slot[pos], head, c, r] = state[u * 8 + j]
+                        state[u * 8 + j] = h[h_slot[pos], head, c, r]
+                T.sync_threads()
+                if use_bf16:
+                    # Compute S^T M^T (reverse: S^T M). Preserve the original
+                    # 32-wide panel order and BF16 products: M_hi*S_lo,
+                    # M_lo*S_hi, M_hi*S_hi. Each product takes two K=16 MMAs.
+                    for p in T.unroll(4):
+                        for q in T.unroll(16):
+                            r = warp * 16 + lane // 4 + q // 4 % 2 * 8
+                            c = (
+                                p * 32
+                                + q // 8 * 16
+                                + lane % 4 * 2
+                                + q % 2
+                                + q // 2 % 2 * 8
+                            )
+                            b = (
+                                m[m_slot[pos], head, c, r]
+                                if reverse
+                                else m[m_slot[pos], head, r, c]
+                            )
+                            bh[q] = T.cast(b, "bfloat16")
+                            bl[q] = T.cast(b - T.cast(bh[q], "float32"), "bfloat16")
+                        for u in T.unroll(tiles):
+                            for pair in T.unroll(2):
+                                for z in T.vectorized(8):
+                                    q = pair * 8 + z
+                                    hi[q] = exchange[u, 0, p * 2 + q // 8, lane, q % 8]
+                                    lo[q] = exchange[u, 1, p * 2 + q // 8, lane, q % 8]
+                            mma_panel(lo, bh, state, u)
+                            mma_panel(hi, bl, state, u)
+                            mma_panel(hi, bh, state, u)
+                else:
+                    for p in T.unroll(8):
+                        for q in T.unroll(8):
+                            r = warp * 16 + lane // 4 + q // 2 % 2 * 8
+                            c = p * 16 + lane % 4 + q % 2 * 4 + q // 4 * 8
+                            b = (
+                                m[m_slot[pos], head, c, r]
+                                if reverse
+                                else m[m_slot[pos], head, r, c]
+                            )
+                            if tf32:
+                                split_tf32(b, bh, bl, q)
+                            else:
+                                bh[q] = b
+                        for u in T.unroll(tiles):
+                            for q in T.unroll(8):
+                                idx = (q // 4 * 4 + q % 2 * 2 + q // 2 % 2) * 32 + lane
+                                hi[q] = exchange[u, 0, p, idx // 8, idx % 8]
+                                if tf32:
+                                    lo[q] = exchange[u, 1, p, idx // 8, idx % 8]
+                            if tf32:
+                                mma_panel(lo, bh, state, u)
+                                mma_panel(hi, bl, state, u)
+                            mma_panel(hi, bh, state, u)
+            last = first + step * (count - 1)
+            if count > 1 and out_slot[last] >= 0:
+                for u in T.unroll(tiles):
+                    for j in T.unroll(8):
+                        r = v + u * 16 + lane // 4 + j // 2 % 2 * 8
+                        c = warp * 16 + lane % 4 * 2 + j % 2 + j // 4 * 8
+                        out[out_slot[last], head, c, r] = state[u * 8 + j]
+
     # Without slots the sequence map doubles as the three unused pointers.
     if use_slots:
         slot_size = T.dynamic("slot_size")
         output_rows = T.dynamic("output_rows")
         seed_rows = T.dynamic("seed_rows")
 
+        mask_shape = [slot_size] if register_scan else [cp_batch_size, H]
+        mask_type = seqlen_dtype if register_scan else mask_dtype
+        # Keep the generic grid flattened so document counts can exceed grid.y.
+        grid_x = H * (8 // tiles) if register_scan else H * T.ceildiv(DV, block_DV) * raw_batch_size
+        grid_y = raw_batch_size if register_scan else 1
+
         @T.prim_func
         def tilelang_correct_h0_kernel(
             raw_h0: T.Tensor([seed_rows, H, DK, DV], dtype=res_dtype),
             ht_buffer: T.Tensor(state_shape, dtype=h_buffer_dtype),
             mt_buffer: T.Tensor([cp_batch_size, H, DK, DK], dtype=m_buffer_dtype),
-            fallback_mask: T.Tensor([cp_batch_size, H], dtype=mask_dtype),
+            fallback_mask: T.Tensor(mask_shape, dtype=mask_type),
             seq_map_r2c: T.Tensor([raw_batch_size + 1], dtype=seqlen_dtype),
             h_slot: T.Tensor([slot_size], dtype=seqlen_dtype),
             m_slot: T.Tensor([slot_size], dtype=seqlen_dtype),
@@ -483,13 +681,19 @@ def tilelang_correct_h0(
             cp_h0: T.Tensor([output_rows, H, DK, DV], dtype=res_dtype),
         ):
             with T.Kernel(
-                T.ceildiv(DV, block_DV) * H * raw_batch_size,
-                threads=256 if enable_aiu else 128,
-            ) as (bbhv,):
-                correct_body(
-                    bbhv, raw_h0, ht_buffer, mt_buffer, fallback_mask,
-                    seq_map_r2c, cp_h0, h_slot, m_slot, out_slot,
-                )
+                grid_x, grid_y,
+                threads=256 if register_scan or enable_aiu else 128,
+            ) as (pid, doc):
+                if register_scan:
+                    register_body(
+                        pid, doc, ht_buffer, mt_buffer, seq_map_r2c,
+                        h_slot, m_slot, out_slot, cp_h0,
+                    )
+                else:
+                    correct_body(
+                        pid, raw_h0, ht_buffer, mt_buffer, fallback_mask,
+                        seq_map_r2c, cp_h0, h_slot, m_slot, out_slot,
+                    )
 
     elif use_raw_h0:
 
@@ -758,11 +962,38 @@ def tilelang_correct_h0(
     else:
         kernel = tilelang_correct_h0_kernel
 
+    if register_scan:
+        # CP supplies valid input slots and register_body guards negative outputs.
+        return kernel.with_attr(
+            "tilelang_pass_configs", {"tl.disable_safe_memory_legalize": True},
+        )
     if enable_aiu:
         return kernel.with_attr(
             "tilelang_pass_configs", {"tl.disable_aiu_lower": False},
         )
     return kernel
+
+
+@lru_cache(maxsize=64)
+def _cached_slot_correction(device, heads, dtype, reverse, precision):
+    # Keep compiled launchers per device. Re-entering JIT dispatch is
+    # measurable on short inter-CP scans.
+    return tilelang_correct_h0(
+        H=heads, DK=128, DV=128, res_dtype=torch.float32, accum_dtype="float32",
+        h_buffer_dtype=torch.float32, m_buffer_dtype=torch.float32,
+        seqlen_dtype=dtype, mask_dtype=None, use_raw_h0=False, state_v_first=False,
+        reverse=reverse, transpose_m=reverse, use_slots=True, precision=precision,
+    )
+
+
+def scan_slots(h, m, seq_map, h_slot, m_slot, out_slot, output_rows, reverse):
+    kernel = _cached_slot_correction(
+        h.device, h.shape[1], seq_map.dtype, reverse, SLOT_PRECISION,
+    )
+    out = h.new_empty((output_rows, *h.shape[1:]))
+    # Alias existing buffers for the unused seed and mask arguments.
+    kernel(out, h, m, h_slot, seq_map, h_slot, m_slot, out_slot, out)
+    return out
 
 
 def _correct_states(
@@ -787,14 +1018,13 @@ def _correct_states(
     assert k_head_dim == v_head_dim == 128
     assert m_buffer.shape == (n_rows, num_heads, k_head_dim, k_head_dim)
 
-    slots = (h_slot, m_slot, out_slot)
-    use_slots = any(slot is not None for slot in slots)
+    use_slots = h_slot is not None or m_slot is not None or out_slot is not None
     if use_slots:
-        if not all(slot is not None for slot in slots):
+        if h_slot is None or m_slot is None or out_slot is None:
             raise ValueError("h_slot, m_slot and out_slot must be supplied together")
-        for slot in slots:
-            assert slot.ndim == 1 and slot.shape == h_slot.shape
-            assert slot.dtype == seq_map_r2c.dtype and slot.device == h_buffer.device
+        assert h_slot.ndim == 1 and h_slot.shape == m_slot.shape == out_slot.shape
+        assert h_slot.dtype == m_slot.dtype == out_slot.dtype == seq_map_r2c.dtype
+        assert h_slot.device == m_slot.device == out_slot.device == h_buffer.device
         # Zigzag owns two chunks per document; ordinary inter-CP needs one boundary.
         output_rows = 2 * (seq_map_r2c.numel() - 1) if is_zigzag else 1
     else:
@@ -802,8 +1032,9 @@ def _correct_states(
 
     if (use_slots and raw_state is None and fallback_mask is None
             and not state_v_first and h_buffer.dtype == m_buffer.dtype == torch.float32
-            and all(t.is_contiguous() for t in (h_buffer, m_buffer, seq_map_r2c, *slots))):
-        out = scan_slots(h_buffer, m_buffer, seq_map_r2c, *slots, output_rows, reverse)
+            and h_buffer.is_contiguous() and m_buffer.is_contiguous() and seq_map_r2c.is_contiguous()
+            and h_slot.is_contiguous() and m_slot.is_contiguous() and out_slot.is_contiguous()):
+        out = scan_slots(h_buffer, m_buffer, seq_map_r2c, h_slot, m_slot, out_slot, output_rows, reverse)
         return out if is_zigzag else out[0]
 
     # Masks address physical h rows, including when h and M share a packed buffer.
@@ -839,7 +1070,7 @@ def _correct_states(
     )
     args = [h_buffer, m_buffer, fallback_mask, seq_map_r2c]
     if use_slots:
-        args.extend(slots)
+        args.extend((h_slot, m_slot, out_slot))
     args.append(out)
     if use_raw_h0 or use_slots:
         # The slot kernel ignores the seed when use_raw_h0 is false.
