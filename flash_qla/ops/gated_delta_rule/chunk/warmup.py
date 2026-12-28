@@ -361,13 +361,15 @@ def _warm_aux(cfg):
 
 
 def _warm_l2norm(cfg):
-    from flash_qla.utils import l2norm_fwd, l2norm_bwd
+    from flash_qla.utils import l2norm_fwd
+    from . import _finish_qk_grad
 
     S = cfg.S_list[0]
     x = torch.randn(1, 2 * S, cfg.Hg, cfg.K, dtype=cfg.dtype, device=cfg.device)
     y, rstd = l2norm_fwd(x)
     if cfg.training:
-        l2norm_bwd(x, rstd, torch.randn_like(y))
+        grad = torch.randn(1, 2 * S, cfg.H, cfg.K, dtype=cfg.dtype, device=cfg.device)
+        _finish_qk_grad(y, rstd, grad)
 
 
 # ---------------------------------------------------------------------------
