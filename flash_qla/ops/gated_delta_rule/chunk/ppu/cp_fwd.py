@@ -12,6 +12,7 @@ import torch
 import tilelang
 import tilelang.language as T
 
+from .slot_scan import scan_slots
 from .utils import should_enable_aiu
 
 
@@ -802,14 +803,8 @@ def _correct_states(
     if (use_slots and raw_state is None and fallback_mask is None
             and not state_v_first and h_buffer.dtype == m_buffer.dtype == torch.float32
             and all(t.is_contiguous() for t in (h_buffer, m_buffer, seq_map_r2c, *slots))):
-        try:
-            from .slot_scan import scan_slots
-        except ModuleNotFoundError as exc:
-            if exc.name != "triton":
-                raise
-        else:
-            out = scan_slots(h_buffer, m_buffer, seq_map_r2c, *slots, output_rows, reverse)
-            return out if is_zigzag else out[0]
+        out = scan_slots(h_buffer, m_buffer, seq_map_r2c, *slots, output_rows, reverse)
+        return out if is_zigzag else out[0]
 
     # Masks address physical h rows, including when h and M share a packed buffer.
     if fallback_mask is None:
