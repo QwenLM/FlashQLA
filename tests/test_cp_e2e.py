@@ -59,6 +59,7 @@ CONFIGS = [
     pytest.param([0, 1031, 4096], 2, 8, 8, 1.0, False, False, False, id="offset-ragged-ws2"),
     pytest.param([0, 4096], 2, 8, 16, 1 / 16, False, False, False, id="gva-ws2"),
     pytest.param([0, 519, 4096], 2, 4, 4, 1.0, True, True, False, id="allflags-ws2"),
+    pytest.param([0, 519, 519, 4096], 2, 4, 4, 1.0, True, True, False, id="empty-doc-ws2"),
     *[
         pytest.param([0, T], 2, 4, 4, 1.0, False, False, True,
                      id=f"long-memory-{T // 1024}k-ws2")

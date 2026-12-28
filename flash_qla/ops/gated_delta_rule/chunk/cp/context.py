@@ -13,6 +13,7 @@ import tilelang
 
 from flash_qla.utils import tensor_cache
 from flash_qla.utils.copy import copy_to_device, copy_to_host
+from flash_qla.utils.index import nonempty_bwd_layout
 from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 
 from .autocp import current_arch, is_calibrated
@@ -74,6 +75,7 @@ class FlashQLACPContext:
     seq_map_c2r: torch.Tensor | None = None
     ht_mask: torch.Tensor | None = None
     ht_mask_bwd: torch.Tensor | None = None
+    intra_bwd_layout: tuple[torch.Tensor, torch.Tensor] | None = None
 
     def copy_for_backward(self) -> "FlashQLACPContext":
         copied = FlashQLACPContext(
@@ -110,6 +112,7 @@ class FlashQLACPContext:
                 self.intra_cp_cu_seqlens.clone() if self.intra_cp_cu_seqlens is not None else None
             )
             copied.intra_cp_cu_seqlens_cpu = self.intra_cp_cu_seqlens_cpu
+            copied.intra_bwd_layout = self.intra_bwd_layout
             copied.seq_map_r2c = self.seq_map_r2c.clone() if self.seq_map_r2c is not None else None
             copied.seq_map_c2r = self.seq_map_c2r.clone() if self.seq_map_c2r is not None else None
             copied.ht_mask = self.ht_mask.clone() if self.ht_mask is not None else None
@@ -199,6 +202,8 @@ def build_cp_context(
       chunk driver's automatic path: it joins the ``tensor_cache`` key, so a caller that
       passes a fresh ``g`` every step gets a miss every step -- one device sync per call
       to read the gate, and no CUDA graph capture (a miss under capture asserts).
+    - Mixed batches keep all state slots. Only nonempty documents enter the
+      intra-CP decision. Callers must filter batches with no valid tokens.
     - ``force_intra_cp`` bypasses the intra decision and always splits, for tests and
       profiling that need the intra path on configurations it would skip.
     - KV and VK state layouts share the same partition decision and context cache.
@@ -299,6 +304,7 @@ def _build_cp_context_impl(
             fold_split_slot=inter_ctx.fold_split_slot,
             intra_cp_cu_seqlens=intra_ctx.intra_cp_cu_seqlens,
             intra_cp_cu_seqlens_cpu=intra_ctx.intra_cp_cu_seqlens_cpu,
+            intra_bwd_layout=intra_ctx.intra_bwd_layout,
             seq_map_r2c=intra_ctx.seq_map_r2c,
             seq_map_c2r=intra_ctx.seq_map_c2r,
             ht_mask=intra_ctx.ht_mask,
@@ -336,6 +342,7 @@ def _build_cp_context_impl(
             pre_num_conv_tokens=inter_ctx.pre_num_conv_tokens,
             intra_cp_cu_seqlens=intra_ctx.intra_cp_cu_seqlens,
             intra_cp_cu_seqlens_cpu=intra_ctx.intra_cp_cu_seqlens_cpu,
+            intra_bwd_layout=intra_ctx.intra_bwd_layout,
             seq_map_r2c=intra_ctx.seq_map_r2c,
             seq_map_c2r=intra_ctx.seq_map_c2r,
             ht_mask=intra_ctx.ht_mask,
@@ -668,8 +675,14 @@ def _build_intra_cp_context(
         torch.tensor(ht_mask_bwd, dtype=torch.bool, device="cpu"), device, non_blocking=True
     )
 
+    bwd_layout = None
+    if 0 in num_chunks:
+        counts = tilelang.cdiv(cp_cu_seqlens_cpu.diff(), chunk_size).tolist()
+        bwd_layout = nonempty_bwd_layout(cp_cu_seqlens, cp_cu_seqlens_cpu, counts, chunk_size)
+
     return FlashQLACPContext(
         is_intra=True,
+        intra_bwd_layout=bwd_layout,
         cu_seqlens=raw_cu_seqlens,
         intra_cp_cu_seqlens=cp_cu_seqlens,
         intra_cp_cu_seqlens_cpu=cp_cu_seqlens_cpu,
@@ -695,19 +708,15 @@ def _calc_intra_cp_seqs(
     raw_cu_seqlens_list = cu_seqlens_cpu.tolist()
     seqlens = [raw_cu_seqlens_list[i + 1] - raw_cu_seqlens_list[i]
                for i in range(len(raw_cu_seqlens_list) - 1)]
+    if min(seqlens, default=0) < 0:
+        raise ValueError("cu_seqlens must be nondecreasing")
     num_chunks = [tilelang.cdiv(x, chunk_size) for x in seqlens]
 
-    if any(c == 0 for c in num_chunks):
-        if force_intra_cp:
-            raise ValueError("intra CP does not support empty varlen documents")
-        # Empty documents have no chunks. The AutoCP cost model and partitioner
-        # assume every document contributes at least one chunk, so keep the
-        # regular (non-CP) path for this batch.
-        return FlashQLACPContext(is_intra=False, cu_seqlens=raw_cu_seqlens)
-
+    # Price only sequences with work. The partition maps below still need every state slot.
+    active_chunks = [c for c in num_chunks if c]
     if AUTOCP_MODEL:
         use_cp, max_local_chunks = autocp_decide(
-            num_chunks=num_chunks, num_v_heads=num_v_heads,
+            num_chunks=active_chunks, num_v_heads=num_v_heads,
             P=MULTI_PROCESSOR_COUNT, chunk=chunk_size, is_train=is_train, g=g,
         )
     else:
@@ -718,13 +727,13 @@ def _calc_intra_cp_seqs(
             RuntimeWarning, stacklevel=2,
         )
         use_cp, max_local_chunks = _heuristic_intra_cp(
-            num_chunks, num_v_heads, is_train)
+            active_chunks, num_v_heads, is_train)
 
     if force_intra_cp and not use_cp:
         use_cp = True
         if max_local_chunks is None:
             _, max_local_chunks = _heuristic_intra_cp(
-                num_chunks, num_v_heads, is_train)
+                active_chunks, num_v_heads, is_train)
 
     if not use_cp:
         return FlashQLACPContext(is_intra=False, cu_seqlens=raw_cu_seqlens)

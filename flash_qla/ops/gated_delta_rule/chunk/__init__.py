@@ -191,7 +191,7 @@ def chunk_gated_delta_rule_bwd(
         state_v_first=state_v_first,
     )
     # Empty segments have no last chunk to prefetch. Only compact the state rows.
-    layout = None if cp_context.is_intra else prepare_bwd_layout(cu, chunk_size)
+    layout = cp_context.intra_bwd_layout if cp_context.is_intra else prepare_bwd_layout(cu, chunk_size)
     bwd_cu, active = layout if layout is not None else (cu, None)
     bwd_dht = dht.index_select(0, active) if active is not None and dht is not None else dht
     dq, dk, dv, dg, db, dh0 = fused_gdr_bwd(

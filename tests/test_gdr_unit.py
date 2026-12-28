@@ -930,18 +930,23 @@ def test_backend_dispatch():
 @pytest.mark.gpu
 @pytest.mark.needs_bwd
 @pytest.mark.parametrize("state_v_first", [False, True], ids=["kv", "vk"])
-def test_empty_documents_preserve_states_and_gradients(state_v_first):
+@pytest.mark.parametrize("force", [False, True])
+def test_empty_documents_preserve_states_and_gradients(state_v_first, force):
     from flash_qla import chunk_gated_delta_rule
+    from flash_qla.ops.gated_delta_rule.chunk import build_cp_context
 
     q, k, v, g, beta, do, _, _, h0, dht, cu, _ = make_inputs(
-        1, 130, 2, 4, True, [0, 0, 65, 65, 130, 130], True, state_v_first,
+        1, 1090, 2, 4, True, [0, 0, 1025, 1025, 1090, 1090], True, state_v_first,
     )
     inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta, h0))
 
     def run(lengths, states, terminal):
+        ctx = build_cp_context(lengths, enable_inter=False, num_v_heads=v.shape[2], force_intra_cp=force)
+        if force:
+            assert ctx.is_intra and ctx.intra_cp_cu_seqlens.numel() > lengths.numel()
         o, ht = chunk_gated_delta_rule(
             *inputs[:5], initial_state=states, cu_seqlens=lengths,
-            output_final_state=True, auto_cp=False, state_v_first=state_v_first,
+            output_final_state=True, cp_context=ctx, state_v_first=state_v_first,
         )
         return o, ht, *torch.autograd.grad((o, ht), (*inputs[:5], states), (do, terminal))
 
