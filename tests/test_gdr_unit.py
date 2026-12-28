@@ -39,6 +39,7 @@ CONFIGS = [
     pytest.param(1, 4096, 4, 4, True, [0, 517, 883, 1010, 3767, 4096], True, False, id="vl-disparate"),
     pytest.param(1, 4096, 16, 32, True, [0, 410, 841, 1135, 2126, 2512, 4096], True, False, id="vl-gqa"),
     pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], True, False, id="vl-padded"),
+    pytest.param(1, 128, 4, 4, True, [0, 64, 64, 128], True, False, id="vl-empty-doc"),
     # T=1000 leaves a 40-row tail tile across block_DV 64/64/128
     pytest.param(1, 1000, 4, 16, True, [0, 1000], True, False, id="vl-partial-tile"),
     # long stress: no h compare (o/s only)
@@ -482,6 +483,18 @@ def test_bwd_deterministic(
             assert_relative(dh0_i, dh0_ref, f"dh0 iter {i}")
 
 
+@pytest.mark.gpu
+def test_prepare_chunk_indices_preserves_empty_documents():
+    from flash_qla.utils import prepare_chunk_indices
+    from flash_qla.utils.index import prepare_varlen_metadata
+
+    cu = torch.tensor([0, 64, 64, 128], device=DEVICE, dtype=torch.int32)
+    indices = prepare_chunk_indices(cu, CHUNK_SIZE)
+    assert indices.tolist() == [[0, 0], [2, 0]]
+
+    cu2 = cu.clone()
+    prepare_varlen_metadata(cu2, cu2.cpu(), is_train=False)
+    assert cu2._flash_qla_prepared_varlen.chunk_indices.tolist() == [[0, 0], [2, 0]]
 # ---------------------------------------------------------------------------
 # Partial-tile layouts: fp16 + block_DV sweep + bitwise repeats
 # ---------------------------------------------------------------------------
@@ -766,6 +779,78 @@ def test_e2e_autograd(dtype, use_h0, force_cp, use_dht):
     assert_relative(b_g.grad, db_ref, f"db ({tag})")
     if use_h0:
         assert_relative(h0_g.grad, dh0_ref, f"dh0 ({tag})")
+
+
+@pytest.fixture
+def checkpoint_inputs():
+    q, k, v, g, beta, *_ = make_inputs(1, 4096, 4, 16, False, None, False, False)
+    # Asymmetric decay makes the forward and backward warmup lengths differ.
+    g.zero_()
+    g[:, 2 * CHUNK_SIZE::3 * CHUNK_SIZE] = -11
+    return q, k, v, g, beta
+
+
+@pytest.mark.gpu
+def test_training_fwd_without_cp_cache(checkpoint_inputs):
+    from flash_qla import chunk_gated_delta_rule_fwd
+
+    _, _, ref, _, ht_ref, _ = chunk_gated_delta_rule_fwd(
+        *checkpoint_inputs, enable_fwd_cp_cache=True,
+    )
+    _, _, out, _, ht, cache = chunk_gated_delta_rule_fwd(*checkpoint_inputs, is_train=True)
+    assert cache is None
+    torch.testing.assert_close((out, ht), (ref, ht_ref), rtol=0, atol=0)
+
+
+@pytest.mark.gpu
+def test_cp_cache_with_inference_policy(checkpoint_inputs):
+    *_, cache = chunk_gated_delta_rule_fwd_qla(
+        *checkpoint_inputs, force_intra_cp=True, is_train=False, enable_fwd_cp_cache=True,
+    )
+    assert cache is not None
+    assert cache.num_warmup_bwd is not None
+    assert cache.fallback_bwd is not None
+
+
+@pytest.mark.gpu
+@torch.no_grad()
+def test_no_grad_defaults_to_inference(checkpoint_inputs):
+    from flash_qla import chunk_gated_delta_rule
+
+    previous = torch.get_deterministic_debug_mode()
+    try:
+        torch.use_deterministic_algorithms(False)
+        ref = chunk_gated_delta_rule(*checkpoint_inputs, output_final_state=True, is_train=False)
+        torch.use_deterministic_algorithms(True)
+        for kwargs in ({}, {"is_train": False}):
+            actual = chunk_gated_delta_rule(*checkpoint_inputs, output_final_state=True, **kwargs)
+            torch.testing.assert_close(actual, ref, rtol=0, atol=0)
+    finally:
+        torch.set_deterministic_debug_mode(previous)
+
+
+@pytest.mark.gpu
+@pytest.mark.needs_bwd
+@pytest.mark.parametrize("cache", [False, True])
+def test_checkpoint_training_mode(checkpoint_inputs, cache):
+    from torch.utils.checkpoint import checkpoint
+    from flash_qla import chunk_gated_delta_rule
+
+    q, k, v, g, beta = checkpoint_inputs
+
+    def block(x, is_train=None):
+        # Like a projection inside the checkpoint, x * 0.5 has no grad on the first pass.
+        return chunk_gated_delta_rule(
+            q, k, x * 0.5, g, beta, enable_fwd_cp_cache=cache, is_train=is_train,
+        )[0]
+
+    def run(recompute):
+        x = v.detach().requires_grad_()
+        out = checkpoint(block, x, True, use_reentrant=True) if recompute else block(x)
+        out.float().square().sum().backward()
+        return out, x.grad
+
+    torch.testing.assert_close(run(True), run(False), rtol=0, atol=0)
 
 
 @pytest.mark.gpu

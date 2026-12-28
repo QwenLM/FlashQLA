@@ -139,6 +139,32 @@ def row_counts(df: pd.DataFrame, backend: str) -> dict[str, int]:
             for row in coef_rows(backend, KERNELS)}
 
 
+def _nonnegative_lstsq(X: np.ndarray, y: np.ndarray) -> np.ndarray:
+    """Least squares with a >= 0, b >= 0, c >= 0 (the physical signs).
+
+    ``np.linalg.lstsq`` leaves the intercept free, so near-collinear rows can
+    produce a negative fixed overhead and make the model underestimate short
+    sequences.  There are only three coefficients, so enumerate the active
+    sets exactly instead of adding a scipy dependency.
+    """
+    n = X.shape[1]
+    best = np.zeros(n, dtype=float)
+    best_residual = float(np.sum(y * y))
+    for mask in range(1, 1 << n):
+        cols = np.flatnonzero([(mask >> i) & 1 for i in range(n)])
+        coef, *_ = np.linalg.lstsq(X[:, cols], y, rcond=None)
+        if np.any(coef < -1e-12):
+            continue
+        coef = np.maximum(coef, 0.0)
+        candidate = np.zeros(n, dtype=float)
+        candidate[cols] = coef
+        residual = float(np.sum((X @ candidate - y) ** 2))
+        if residual < best_residual:
+            best = candidate
+            best_residual = residual
+    return best
+
+
 def fit_row(df: pd.DataFrame, row: str, settings=None) -> np.ndarray:
     sub = df if settings is None else df[df["setting"].isin(settings)]
     blocks = _row_blocks(sub, row)
@@ -150,9 +176,7 @@ def fit_row(df: pd.DataFrame, row: str, settings=None) -> np.ndarray:
             f"L_cp grid) so both sides of its launch rule are covered.")
     X = np.concatenate([b[0] for b in blocks], axis=0)
     y = np.concatenate([b[1] for b in blocks], axis=0)
-    coef, *_ = np.linalg.lstsq(X, y, rcond=None)
-    coef[0] = max(coef[0], 0.0)
-    return coef
+    return _nonnegative_lstsq(X, y)
 
 
 def fit_all(df: pd.DataFrame, P: int, chunk: int = 64, *, arch: str) -> dict:

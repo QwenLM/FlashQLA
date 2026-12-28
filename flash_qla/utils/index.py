@@ -122,7 +122,9 @@ def _fallback_prepare_chunk_indices(
             for n in tilelang.cdiv(prepare_lens(cu_seqlens_cpu), chunk_size).tolist()
         ]
     )
-    indices = torch.stack([indices.eq(0).cumsum(0) - 1, indices], 1)
+    counts = tilelang.cdiv(prepare_lens(cu_seqlens_cpu), chunk_size)
+    seq_ids = torch.repeat_interleave(torch.arange(counts.numel()), counts)
+    indices = torch.stack([seq_ids, indices], 1)
     return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype)
 
 
@@ -180,10 +182,13 @@ def prepare_varlen_metadata(
 
     counts = (lengths + CHUNK_SIZE - 1) // CHUNK_SIZE
     offsets = torch.cat((counts.new_zeros(1), counts.cumsum(0)))
-    # Match the original indices.eq(0).cumsum()-1 semantics, including empty documents.
     chunk_counts = counts.tolist()
-    positions = torch.cat([torch.arange(n) for n in chunk_counts]) if counts.numel() else torch.empty(0, dtype=torch.long)
-    indices = torch.stack((positions.eq(0).cumsum(0) - 1, positions), dim=1)
+    positions = (
+        torch.cat([torch.arange(n) for n in chunk_counts])
+        if chunk_counts else torch.empty(0, dtype=torch.long)
+    )
+    seq_ids = torch.repeat_interleave(torch.arange(counts.numel()), counts)
+    indices = torch.stack((seq_ids, positions), dim=1)
 
     cp_context = None
     if group is not None or num_v_heads is not None:

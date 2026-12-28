@@ -181,6 +181,7 @@ def widths(backend: str, kernel: str) -> tuple[int, ...]:
     return rule.widths if isinstance(rule, Rule) else (rule,)
 
 
+@functools.lru_cache(maxsize=512)
 def launch_config(backend: str, kernel: str, shape: LaunchShape) -> LaunchConfig:
     rule = _rule(backend, kernel)
     if rule is _CORRECTION_RULES.get(backend):

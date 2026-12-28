@@ -11,6 +11,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from flash_qla.ops.gated_delta_rule.chunk import CHUNK_SIZE
 from flash_qla.ops.gated_delta_rule.chunk.cp import build_cp_context
+from flash_qla.ops.gated_delta_rule.chunk.cp.autocp import decide
 from flash_qla.ops.gated_delta_rule.chunk.cp.context import (
     _build_intra_cp_context,
     _calc_inter_cp_seqs,
@@ -244,6 +245,15 @@ def test_zigzag_fold_slots_on_cpu(world_size, dtype):
         assert owned.sum().item() == local.numel()
         local[ctx.fold_out_slot[owned].long()] = expected_h[owned]
         assert torch.equal(local, h_by_rank[rank])
+
+
+def test_autocp_budget_counts_only_splits():
+    # The first wave would repeat the separately priced no-CP baseline.
+    chunks = [128]
+    result = decide(num_chunks=chunks, num_v_heads=48, P=39, arch="m890p", max_evals=3, debug=True)
+    sizes = [s for s, _ in result["sweep"]]
+    assert max(chunks) not in sizes
+    assert len(sizes) == len(set(sizes)) == 3
 
 
 @pytest.mark.gpu
