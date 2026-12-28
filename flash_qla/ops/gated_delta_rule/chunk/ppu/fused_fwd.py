@@ -7,13 +7,12 @@ import tilelang.language as T
 from tilelang.layout import make_ppu_swizzled_layout
 from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntrinEmitter
 
-from flash_qla.utils import prepare_chunk_offsets
+from flash_qla.utils.index import prepare_chunk_layout
 
 from .utils import should_enable_aiu
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
-TARGET_NUM_CTAS = int(MULTI_PROCESSOR_COUNT * 0.7)
 
 
 @tilelang.jit(
@@ -689,9 +688,13 @@ def fused_gdr_fwd(
     output_h = output_h or False
     output_o = output_o if output_o is not None else True
 
+    from ..cp.autocp.launch import ppu_fwd_dv
+
     if cu_seqlens is None:
         real_batch_size = batch_size
-        num_chunks = tilelang.cdiv(num_tokens, chunk_size) if output_h else 0
+        chunks_per_seq = tilelang.cdiv(num_tokens, chunk_size)
+        num_chunks = chunks_per_seq if output_h else 0
+        runs = ((chunks_per_seq, real_batch_size),)
         cu_seqlens = torch.empty((batch_size + 1), dtype=torch.int32, device=k.device)
         chunk_offsets = torch.empty(
             (batch_size + 1), dtype=torch.int32, device=k.device
@@ -700,7 +703,8 @@ def fused_gdr_fwd(
         is_varlen = False
     else:
         real_batch_size = len(cu_seqlens) - 1
-        chunk_offsets, num_chunks = prepare_chunk_offsets(cu_seqlens, chunk_size)
+        chunk_offsets, num_chunks, chunk_counts = prepare_chunk_layout(cu_seqlens, chunk_size)
+        runs = ((num_chunks, 1),) if real_batch_size == 1 else tuple((n, 1) for n in chunk_counts)
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
         num_chunks = num_chunks if output_h else 0
         seqlen_dtype = cu_seqlens.dtype
@@ -751,11 +755,7 @@ def fused_gdr_fwd(
         )
     o = torch.empty_like(v)
 
-    grid_size = real_batch_size * H
-    if grid_size >= TARGET_NUM_CTAS:
-        block_DV = 128
-    else:
-        block_DV = 64
+    block_DV = ppu_fwd_dv(H, real_batch_size, MULTI_PROCESSOR_COUNT, runs)
 
     tilelang_fused_chunk_gdr_fwd_kernel = tilelang_fused_chunk_gdr_fwd(
         H,
