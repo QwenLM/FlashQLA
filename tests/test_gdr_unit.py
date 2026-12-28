@@ -38,6 +38,7 @@ CONFIGS = [
     pytest.param(1, 4096, 4, 4, True, [0, 517, 883, 1010, 3767, 4096], True, False, id="vl-disparate"),
     pytest.param(1, 4096, 16, 32, True, [0, 410, 841, 1135, 2126, 2512, 4096], True, False, id="vl-gqa"),
     pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], True, False, id="vl-padded"),
+    pytest.param(1, 128, 4, 4, True, [0, 64, 64, 128], True, False, id="vl-empty-doc"),
     # T=1000 leaves a 40-row tail tile across block_DV 64/64/128
     pytest.param(1, 1000, 4, 16, True, [0, 1000], True, False, id="vl-partial-tile"),
     # long stress: no h compare (o/s only)
@@ -481,6 +482,18 @@ def test_bwd_deterministic(
             assert_relative(dh0_i, dh0_ref, f"dh0 iter {i}")
 
 
+@pytest.mark.gpu
+def test_prepare_chunk_indices_preserves_empty_documents():
+    from flash_qla.utils import prepare_chunk_indices
+    from flash_qla.utils.index import prepare_varlen_metadata
+
+    cu = torch.tensor([0, 64, 64, 128], device=DEVICE, dtype=torch.int32)
+    indices = prepare_chunk_indices(cu, CHUNK_SIZE)
+    assert indices.tolist() == [[0, 0], [2, 0]]
+
+    cu2 = cu.clone()
+    prepare_varlen_metadata(cu2, cu2.cpu(), is_train=False)
+    assert cu2._flash_qla_prepared_varlen.chunk_indices.tolist() == [[0, 0], [2, 0]]
 # ---------------------------------------------------------------------------
 # Partial-tile layouts: fp16 + block_DV sweep + bitwise repeats
 # ---------------------------------------------------------------------------
