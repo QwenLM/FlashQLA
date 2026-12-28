@@ -178,7 +178,13 @@ pytest tests/test_cp_e2e.py -q    # needs >= 2 visible cards, spawns one process
 GDN verify/reconstruct module); multi-card: all 64 CP e2e cases pass (ws 2/3/4, inter and
 inter+intra).
 
-The CP correction kernels use bf16x3 at 2e-2 (the strict 2e-5 tier is for the fp32
+On M890P, inter-CP slot scans default to native FP32 MMA for contiguous
+FP32 H/M buffers in K-major layout with no initial state or fallback mask.
+This applies to forward and backward in both contiguous and ZigZag CP.
+Set `FLASH_QLA_PPU_SLOT_PRECISION` to `fp32`, `bf16x3` (previous default),
+or `tf32x3` before importing FlashQLA. Results can differ across modes.
+
+The generic CP correction path still uses bf16x3 at 2e-2 (the strict 2e-5 tier is for the fp32
 corrections on SM90/SM100/SM103). Forcing 2e-5 on M890P: 324/336 pass; only `long64-b48`
 in `tests/test_cp_kernels.py` (one 64-chunk + 47 single-chunk sequences, the longest scan)
 fails across its 12 variants at 5.04e-5–6.77e-5, just 1.01×–1.35× its 5e-5 threshold.
