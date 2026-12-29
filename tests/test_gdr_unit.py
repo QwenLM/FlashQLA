@@ -303,6 +303,89 @@ def test_dg_pair_precision():
     torch.testing.assert_close(dg, expected, rtol=0, atol=0)
 
 
+@pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("hk, hv", [(2, 6), (16, 32), (16, 48)])
+def test_grouped_l2norm_bwd_transposed_batch(hk, hv):
+    from flash_qla.ops.gated_delta_rule.chunk.ppu import grouped_l2norm_bwd
+    from flash_qla.utils import l2norm_fwd
+
+    x = torch.randn(3, 2, hk, HEAD_DIM_K, device=DEVICE, dtype=torch.bfloat16)
+    y, rstd = l2norm_fwd(x)
+    y = y.transpose(0, 1)
+    rstd = rstd.transpose(0, 1).contiguous()
+    dy = torch.randn(2, 3, hv, HEAD_DIM_K, device=DEVICE, dtype=y.dtype)
+    expected = grouped_l2norm_bwd(y.contiguous(), rstd, dy)
+    actual = grouped_l2norm_bwd(y, rstd, dy)
+    assert torch.equal(actual.view(torch.uint8), expected.view(torch.uint8))
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("hk, hv", [(2, 8), (8, 24), (16, 32), (16, 48), (16, 128)])
+@pytest.mark.parametrize("length", [1, 32, 129, 1025])
+def test_training_with_internal_qk_normalization(hk, hv, length):
+    from unittest.mock import patch
+
+    from flash_qla import chunk_gated_delta_rule
+    from flash_qla.ops.gated_delta_rule import chunk
+    from flash_qla.utils import l2norm
+
+    rng = torch.Generator(device=DEVICE).manual_seed(41837)
+    shape = (1, length, hv)
+    g = (
+        torch.nn.functional.logsigmoid(torch.randn(shape, device=DEVICE, generator=rng))
+        / 16
+    )
+    g[..., ::4] = 0
+    beta = torch.randn(shape, device=DEVICE, generator=rng).sigmoid()
+
+    def sample(heads):
+        shape = (1, length, heads, HEAD_DIM_K)
+        return (
+            torch.randn(shape, device=DEVICE, dtype=torch.bfloat16, generator=rng) * 0.1
+        )
+
+    q, k, v = sample(hk), sample(hk), sample(hv)
+    do = torch.randn(v.shape, device=DEVICE, dtype=v.dtype, generator=rng)
+    if length == 1:
+        k.copy_(q)
+        v.fill_(0.125)
+        do.fill_(0.125)
+        g.fill_(-40)
+        beta.fill_(1)
+    elif length == 1025:
+        k.copy_(k[:, :1].clone().expand_as(k))
+        q.copy_(k)
+        g.zero_()
+        beta.fill_(1)
+    elif length == 32:
+        g[:, ::7] = -40
+    else:
+        g[:, -1] = -2.0
+
+    inputs = tuple(x.requires_grad_() for x in (q, k, v, g, beta))
+    ref, _ = chunk_gated_delta_rule(l2norm(q), l2norm(k), v, g, beta, auto_cp=False)
+    expected = torch.autograd.grad(ref, inputs, do)
+    out, _ = chunk_gated_delta_rule(
+        *inputs, use_qk_l2norm_in_kernel=True, auto_cp=False
+    )
+    assert torch.equal(out.view(torch.uint8), ref.view(torch.uint8))
+    with patch.object(
+        chunk, "grouped_l2norm_bwd", wraps=chunk.grouped_l2norm_bwd
+    ) as fused:
+        grads = torch.autograd.grad(out, inputs, do)
+        assert fused.call_count == 2
+
+    for name, actual, target in zip(("dq", "dk", "dv", "dg", "dbeta"), grads, expected):
+        assert actual.shape == target.shape and actual.dtype == target.dtype
+        if name in ("dq", "dk"):
+            assert torch.isfinite(actual).all() and torch.isfinite(target).all()
+            assert_relative(actual, target, name)
+        else:
+            assert torch.equal(actual.view(torch.uint8), target.view(torch.uint8))
+
+
 # ---------------------------------------------------------------------------
 # Forward CP cache
 # ---------------------------------------------------------------------------
