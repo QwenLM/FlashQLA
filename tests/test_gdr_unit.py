@@ -284,22 +284,28 @@ def test_bwd_dg_strong_decay(
 
 @pytest.mark.gpu
 @pytest.mark.m890p
-def test_dg_pair_precision():
+@pytest.mark.parametrize("write, read, threads", [(3, 7, 512), (21, 58, 512), (21, 58, 256)])
+def test_dg_pair_precision(write, read, threads, monkeypatch):
     from flash_qla import chunk_gated_delta_rule
+    from flash_qla.ops.gated_delta_rule.chunk.ppu import fused_bwd
 
-    # A single update at t=3 is read at t=7. Only the intervening gates contribute.
+    # Keep AIU enabled in forward. Column 58 also exercises the second
+    # 16x16 tile of a 256-thread backward warp.
+    if threads == 256:
+        monkeypatch.setattr(fused_bwd, "should_enable_aiu", lambda _: False)
+    length = read + 2
     value = 1 + 2**-7
-    q = torch.zeros(1, 9, 2, 128, device=DEVICE, dtype=torch.bfloat16)
+    q = torch.zeros(1, length, 2, 128, device=DEVICE, dtype=torch.bfloat16)
     k = torch.zeros_like(q)
-    v = torch.zeros(1, 9, 4, 128, device=DEVICE, dtype=torch.bfloat16)
+    v = torch.zeros(1, length, 4, 128, device=DEVICE, dtype=torch.bfloat16)
     do = torch.zeros_like(v)
-    g = torch.zeros(1, 9, 4, device=DEVICE, requires_grad=True)
-    k[:, 3, :, 0] = v[:, 3, :, 0] = 1
-    q[:, 7, :, 0] = do[:, 7, :, 0] = value
+    g = torch.zeros(1, length, 4, device=DEVICE, requires_grad=True)
+    k[:, write, :, 0] = v[:, write, :, 0] = 1
+    q[:, read, :, 0] = do[:, read, :, 0] = value
     o, _ = chunk_gated_delta_rule(q, k, v, g, torch.ones_like(g), scale=1.0, auto_cp=False)
     dg, = torch.autograd.grad(o, g, do)
     expected = torch.zeros_like(g)
-    expected[:, 4:8] = value * value
+    expected[:, write + 1 : read + 1] = value * value
     torch.testing.assert_close(dg, expected, rtol=0, atol=0)
 
 
