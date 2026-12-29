@@ -237,6 +237,7 @@ def tilelang_prepare_h(
             z_fragment_R = T.alloc_fragment((block_S, DK // 2), dtype=accum_dtype)
             g_last_local_S = T.alloc_local((1), dtype=accum_dtype)
             g_last_local_X = T.alloc_local((1), dtype=accum_dtype)
+            next_g_last = T.alloc_local((1), dtype=accum_dtype)
             g_last_local_Y = T.alloc_local((1), dtype=accum_dtype)
             g_prod_X = T.alloc_fragment((1), dtype=accum_dtype)
             g_prod_Y = T.alloc_fragment((1), dtype=accum_dtype)
@@ -320,6 +321,9 @@ def tilelang_prepare_h(
 
             if num_iters > 0:
                 left0 = seq_start_idx
+                next_g_last[0] = g[
+                    batch_idx, T.min(left0 + block_S - 1, seq_end_idx - 1), bh
+                ]
                 copy_left_row = batch_token_base + left0
                 T.copy(
                     k_view[
@@ -383,10 +387,10 @@ def tilelang_prepare_h(
                 # [CONSUMER_Y] Precompute g_last/g. g_shared is async now, so
                 # this must follow the wait; the thread that restores an invalid
                 # tail row is the same thread that consumes it here.
-                g_last_local_Y[0] = g[batch_idx, T.min(left + block_S - 1, seq_end_idx - 1), bh]
+                g_last_local_Y[0] = next_g_last[0]
                 for j_s in T.Parallel(block_S):
                     if left + j_s >= seq_end_idx:
-                        g_shared[roff + j_s] = g[batch_idx, seq_end_idx - 1, bh]
+                        g_shared[roff + j_s] = g_last_local_Y[0]
                     g_rev_exp_shared[j_s] = T.exp2(
                         (g_last_local_Y[0] - g_shared[roff + j_s])
                         * 1.442695
@@ -396,6 +400,9 @@ def tilelang_prepare_h(
                 T.sync_threads()
                 if i_s + 1 < num_iters:
                     left_n = seq_start_idx + (i_s + 1) * block_S
+                    next_g_last[0] = g[
+                        batch_idx, T.min(left_n + block_S - 1, seq_end_idx - 1), bh
+                    ]
                     copy_left_row = batch_token_base + left_n
                     T.copy(
                         k_view[
@@ -442,6 +449,31 @@ def tilelang_prepare_h(
                     )
 
                     T.ptx_commit_group()
+
+                # [PRODUCER] Store S
+                if store_h:
+                    if state_v_first:
+                        T.copy(
+                            h_shared,
+                            h[
+                                batch_idx,
+                                chunk_start_idx + i_s,
+                                bh,
+                                0:DV,
+                                0:DK,
+                            ],
+                        )
+                    else:
+                        T.copy(
+                            h_shared,
+                            h[
+                                batch_idx,
+                                chunk_start_idx + i_s,
+                                bh,
+                                0:DK,
+                                0:DV,
+                            ],
+                        )
 
                 # [CONSUMER_X] X = A^T @ K
                 T.clear(x_fragment)
@@ -541,31 +573,6 @@ def tilelang_prepare_h(
                         emitter_m.ldmatrix_a(m_lhs_regs, x_shared, ki)
                         emitter_m.ldmatrix_b(m_rhs_regs, z_shared_L, ki)
                         emitter_m.mma(m_lhs_regs, m_rhs_regs, m_fragment_L, ki)
-
-                # [PRODUCER] Store S
-                if store_h:
-                    if state_v_first:
-                        T.copy(
-                            h_shared,
-                            h[
-                                batch_idx,
-                                chunk_start_idx + i_s,
-                                bh,
-                                0:DV,
-                                0:DK,
-                            ],
-                        )
-                    else:
-                        T.copy(
-                            h_shared,
-                            h[
-                                batch_idx,
-                                chunk_start_idx + i_s,
-                                bh,
-                                0:DK,
-                                0:DV,
-                            ],
-                        )
 
                 T.sync_threads()
 
