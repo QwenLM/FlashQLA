@@ -439,6 +439,7 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.barrier_wait(bar_5, i_s % 2)
                     # S2[S] O
                     T.copy(o_fragment, o_shared)
+                    T.fence_proxy_async()
 
                     T.barrier_arrive(data_is_free[i_s % 2])
 
