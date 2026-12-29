@@ -400,10 +400,12 @@ def cp_preprocess_bwd(
     state_v_first: bool,
     cp_cache,
 ):
+    import flash_qla.ops.gated_delta_rule.chunk as _chunk_mod
     from flash_qla.ops.gated_delta_rule.chunk import (
-        compute_version, fused_gdr_h, fused_gdr_dh, correct_initial_states, correct_terminal_states,
+        fused_gdr_h, fused_gdr_dh, correct_initial_states, correct_terminal_states,
         aggregate_card_state, get_warmup_chunks_bidi,
     )
+    supports_full_chunks = getattr(_chunk_mod, "_CP_SUPPORTS_FULL_CHUNKS", False)
 
     is_inter, is_intra = cp_context.is_inter, cp_context.is_intra
     if not is_inter and not is_intra:
@@ -523,7 +525,7 @@ def cp_preprocess_bwd(
  
         ppu_kwargs = {}
         if (
-            compute_version == "8.9" and not state_v_first
+            supports_full_chunks and not state_v_first
             and q.shape[-1] == do.shape[-1] == 128 and chunk_size == 64
             and cu_cpu == [0, q.shape[1]] and q.shape[1] % chunk_size == 0
         ):
