@@ -5,7 +5,9 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from flash_qla.utils import is_ppu
+from flash_qla.utils import compute_version, is_ppu
+
+_IS_M890P = is_ppu() and compute_version() == "8.9"
 
 
 @tilelang.jit(
@@ -68,6 +70,20 @@ def group_reduce_vector(
         (batch_size, num_tokens, Hg, K), dtype=buffer.dtype, device=buffer.device
     )
 
+    output = result
+    if (
+        _IS_M890P
+        and buffer.dtype == torch.bfloat16
+        and Hg == 16
+        and H in (32, 48)
+        and K == 128
+        and buffer.is_contiguous()
+    ):
+        # Tile adjacent head groups while preserving the order of FP32 additions.
+        buffer = buffer.view(batch_size, num_tokens * Hg, H // Hg, K)
+        output = result.view(batch_size, num_tokens * Hg, 1, K)
+        H, Hg = H // Hg, 1
+
     tilelang_group_reduce_vector_kernel = tilelang_group_reduce_vector(
         H,
         Hg,
@@ -75,6 +91,6 @@ def group_reduce_vector(
         qkva_dtype=buffer.dtype,
         accum_dtype="float32",
     )
-    tilelang_group_reduce_vector_kernel(buffer, result)
+    tilelang_group_reduce_vector_kernel(buffer, output)
 
     return result

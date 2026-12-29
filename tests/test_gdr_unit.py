@@ -284,6 +284,24 @@ def test_bwd_dg_strong_decay(
 
 @pytest.mark.gpu
 @pytest.mark.m890p
+@pytest.mark.parametrize("hq,hv", [(16, 32), (16, 48), (4, 16)])
+@pytest.mark.parametrize("dtype", DATA_DTYPES, ids=DATA_DTYPE_IDS)
+def test_qk_gradient_reduction(hq, hv, dtype):
+    from flash_qla.ops.utils import group_reduce_vector
+
+    dy = torch.randn(2, 65, hv, HEAD_DIM_K, dtype=dtype, device=DEVICE)
+    dy[:, 0, 1] = -dy[:, 0, 0]
+    grouped = dy.unflatten(2, (hq, hv // hq))
+    acc = torch.zeros_like(grouped[:, :, :, 0], dtype=torch.float32)
+    for part in grouped.unbind(dim=3):
+        acc += part.float()
+    reduced = group_reduce_vector(dy, hq)
+    assert reduced.dtype == dtype
+    assert torch.equal(reduced.view(torch.uint8), acc.to(dtype).view(torch.uint8))
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
 def test_dg_pair_precision():
     from flash_qla import chunk_gated_delta_rule
 
