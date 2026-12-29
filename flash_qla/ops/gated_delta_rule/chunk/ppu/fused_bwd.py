@@ -21,10 +21,26 @@ import os
 import torch
 import tilelang
 import tilelang.language as T
+from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntrinEmitter
 
 from flash_qla.utils import prepare_chunk_offsets
 
 from .utils import should_enable_aiu
+
+_DG_TRANSPOSE = r"""
+#include <tl_templates/ppu/common.h>
+__device__ __forceinline__ void gdn_sub_transpose(float *a, const float *tile, int offset) {
+    unsigned addr = smem_ptr_to_uint(tile) / 16;
+    unsigned x[4];
+    asm volatile("ppu.tc02.ldmatrix.swzl.sync.bulk.tensor.m8n8.x2.trans.diagswap.shared.b32 "
+                 "{%0, %1, %2, %3}, [%4], %5;"
+                 : "=r"(x[0]), "=r"(x[1]), "=r"(x[2]), "=r"(x[3])
+                 : "r"(addr), "r"(0) : "memory");
+    #pragma unroll
+    for (int j = 0; j < 4; ++j) a[4 * offset + j] -= __uint_as_float(x[j]);
+}
+"""
+
 
 @tilelang.jit(
     pass_configs={
@@ -61,6 +77,25 @@ def tilelang_fused_chunk_gdr_bwd(
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
+    threads = 512 if enable_aiu else 256
+
+    # The 64x64 MMA uses four warp rows and two or four warp columns.
+    warps_m = 4
+    warps_n = threads // (32 * warps_m)
+    warp_rows = block_S // warps_m
+    warp_cols = block_S // warps_n
+    # GEMM already assigns the 16x16 layout for a single tile. Pin the
+    # register order when a warp owns two adjacent tiles.
+    two_tiles = warp_cols == 32
+    if two_tiles:
+        dtype = "float16" if qkva_dtype == torch.float16 else "bfloat16"
+        emitter = PPUTensorCoreIntrinEmitter(
+            a_dtype=dtype, b_dtype=dtype, accum_dtype=accum_dtype,
+            a_transposed=False, b_transposed=True,
+            block_row_warps=warps_m, block_col_warps=warps_n,
+            warp_row_tiles=warp_rows, warp_col_tiles=warp_cols, chunk=DK,
+            ppu_arch=15,
+        )
 
     if is_varlen:
         q_shape = (1, num_tokens, Hg, DK)
@@ -133,7 +168,8 @@ def tilelang_fused_chunk_gdr_bwd(
         db: T.Tensor(b_shape, dtype=b_dtype),
         dh0: T.Tensor(h0_shape, dtype=accum_dtype),
     ):
-        with T.Kernel(batch_size * H, threads=512 if enable_aiu else 256) as (bbh,):  # TEST_SAVE
+        with T.Kernel(batch_size * H, threads=threads) as (bbh,):  # TEST_SAVE
+            T.import_source(_DG_TRANSPOSE)
             bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
@@ -212,9 +248,12 @@ def tilelang_fused_chunk_gdr_bwd(
 
             # 16 stages
 
+            if two_tiles:
+                T.annotate_layout({a_fragment: emitter.make_mma_store_layout(a_fragment)})
             T.annotate_layout(
                 {
-                    dg_pair: tilelang.layout.make_swizzled_layout(dg_pair),
+                    # dg_pair is a view of this allocation and shares its layout.
+                    tmp_shared_2_3: tilelang.layout.make_swizzled_layout(tmp_shared_2_3),
                     do_shared: tilelang.layout.make_swizzled_layout(do_shared),
                     q_shared: tilelang.layout.make_swizzled_layout(q_shared),
                     k_shared: tilelang.layout.make_swizzled_layout(k_shared),
@@ -232,9 +271,6 @@ def tilelang_fused_chunk_gdr_bwd(
                     ),
                     tmp_shared_2_2: tilelang.layout.make_swizzled_layout(
                         tmp_shared_2_2
-                    ),
-                    tmp_shared_2_3: tilelang.layout.make_swizzled_layout(
-                        tmp_shared_2_3
                     ),
                     tmp_shared_4_1: tilelang.layout.make_swizzled_layout(
                         tmp_shared_4_1
@@ -603,9 +639,21 @@ def tilelang_fused_chunk_gdr_bwd(
                 # Subtract the transpose in FP32 to preserve cancellation on the diagonal.
                 for j_s, j_t in T.Parallel(block_S, block_S):
                     a_fragment[j_s, j_t] += p_fragment[j_s, j_t]
-                T.copy(a_fragment, dg_pair)
-                for j_s, j_t in T.Parallel(block_S, block_S):
-                    a_fragment[j_s, j_t] -= dg_pair[j_t, j_s]
+                # The b32 load pairs rows four apart. Store even rows before odd rows.
+                for i, j in T.Parallel(block_S, block_S):
+                    dg_pair[i // 8 * 8 + i % 8 // 2 + i % 2 * 4, j] = a_fragment[i, j]
+                T.sync_threads()
+                # Swap warp coordinates and load four registers per 8x16 tile.
+                warp = T.get_thread_binding() // 32
+                for tile in T.unroll(warp_cols // 8):
+                    T.call_extern(
+                        "void", "gdn_sub_transpose", a_fragment.data,
+                        T.access_ptr(
+                            dg_pair[warp // warps_m * warp_cols + tile * 8, warp % warps_m * warp_rows],
+                            "r", 8, 16,
+                        ),
+                        tile,
+                    )
                 T.reduce_sum(a_fragment, dg_fragment_2, dim=1, clear=False)
                 # Sg[S] dg
                 for j_s in T.Parallel(block_S):
@@ -1023,7 +1071,6 @@ def fused_gdr_bwd(
         use_dht=use_dht,
         store_dh0=output_dh0,
         state_v_first=state_v_first,
-        # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd),
     )
     tilelang_fused_chunk_gdr_bwd_kernel(
