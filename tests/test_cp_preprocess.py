@@ -323,6 +323,7 @@ def cp_preprocess_env(monkeypatch):
             )
 
         monkeypatch.setattr(chunk_mod, "_CP_SUPPORTS_SLOT_SCAN", slot_scan, raising=False)
+        monkeypatch.setattr(chunk_mod, "_CP_SUPPORTS_FULL_CHUNKS", False, raising=False)
         monkeypatch.setattr(chunk_mod, "aggregate_card_state", object(), raising=False)
         monkeypatch.setattr(chunk_mod, "fused_gdr_h", mock_fused_gdr_h, raising=False)
         monkeypatch.setattr(chunk_mod, "fused_gdr_dh", mock_fused_gdr_dh, raising=False)
@@ -659,3 +660,66 @@ def test_pure_inter_zeroes_only_non_owned_slots_passed_to_kernels(cp_preprocess_
             assert torch.equal(dht_in[-1], torch.zeros_like(dht_in[-1]))
             if dht_in.shape[0] > 1:
                 assert torch.equal(dht_in[:-1], res["caller_dht_before"][r][:-1])
+
+
+@pytest.mark.parametrize("supports_full_chunks", [False, True], ids=["non-ppu-sm89", "ppu-m890p"])
+def test_cp_bwd_full_chunks_requires_ppu_capability_flag(
+    cp_preprocess_env, monkeypatch, supports_full_chunks
+):
+    """`cp_preprocess_bwd` must gate `full_chunks=True` on `_CP_SUPPORTS_FULL_CHUNKS`,
+    not on `compute_version == '8.9'` (which breaks CPU tests and non-PPU SM89)."""
+    cp_preprocess_env(slot_scan=False)
+    import flash_qla.ops.gated_delta_rule.chunk as chunk_mod
+    import flash_qla.ops.gated_delta_rule.chunk.cp.preprocess as prep_mod
+
+    # Simulate non-PPU SM89 when supports_full_chunks=False: bare compute_version=="8.9"
+    # must NOT leak PPU-only `full_chunks=True` to fused_gdr_dh.
+    monkeypatch.setattr(chunk_mod, "compute_version", "8.9", raising=False)
+    monkeypatch.setattr(chunk_mod, "_CP_SUPPORTS_FULL_CHUNKS", supports_full_chunks, raising=False)
+
+    seen_kwargs = {}
+
+    def spy_fused_gdr_dh(
+        q, k, a, g, b, do, dht, output_dh0, output_dh, scale,
+        cu_seqlens, num_warmup_chunks, state_v_first, **kwargs,
+    ):
+        seen_kwargs.update(kwargs)
+        N = len(cu_seqlens) - 1
+        return None, torch.zeros((N, do.shape[2], k.shape[-1], do.shape[-1]), dtype=torch.float32)
+
+    monkeypatch.setattr(chunk_mod, "fused_gdr_dh", spy_fused_gdr_dh, raising=False)
+
+    T, H, D = 64, 2, 128
+    cu = torch.tensor([0, T], dtype=torch.int32)
+    q = torch.randn(1, T, H, D)
+    k = torch.randn(1, T, H, D)
+    v = torch.randn(1, T, H, D)
+    a = torch.randn(1, T, H, 64)
+    g = torch.randn(1, T, H)
+    beta = torch.randn(1, T, H)
+    do = torch.randn(1, T, H, D)
+    h0 = torch.zeros(1, H, D, D)
+    m_first = torch.eye(D).view(1, 1, D, D).expand(1, H, D, D).clone()
+    ctx = types.SimpleNamespace(
+        is_inter=True,
+        is_intra=False,
+        is_zigzag=False,
+        is_first_rank=True,
+        is_last_rank=True,
+        cu_seqlens=cu,
+        cu_seqlens_cpu=cu,
+    )
+    cp_cache = types.SimpleNamespace(h0=h0, m_first=m_first)
+    monkeypatch.setattr(
+        prep_mod, "_inter_correct_bwd", lambda dh_seq, *args, **kwargs: dh_seq
+    )
+
+    prep_mod.cp_preprocess_bwd(
+        cp_context=ctx, q=q, k=k, v=v, a=a, g=g, beta=beta, do=do,
+        dht=None, scale=1.0, initial_state=None, state_v_first=False, cp_cache=cp_cache,
+    )
+
+    if supports_full_chunks:
+        assert seen_kwargs == {"full_chunks": True}
+    else:
+        assert "full_chunks" not in seen_kwargs
