@@ -154,7 +154,7 @@ BLOCK_DV = {
         "correct_h0": _CORRECTION_RULES["blackwell"], "correct_dht": _CORRECTION_RULES["blackwell"],
     },
     "blackwell_sm120": {
-        "fused_fwd": 128,                            # blackwell_sm120/fused_fwd.py:726
+        "fused_fwd": 64,                             # blackwell_sm120/fused_fwd.py:739
         "correct_h0": 32, "correct_dht": 32,         # blackwell_sm120/cp_fwd.py:282
     },
     # ppu correction has no launch-time selector: block_DV=32 with bf16x3 baked
