@@ -221,21 +221,24 @@ def tilelang_fused_chunk_gdr_fwd(
             data_is_ready = T.alloc_barrier(arrive_count=[64] * 2)
             data_is_free = T.alloc_barrier(arrive_count=[384] * 2)
 
-            bar_o = T.alloc_barrier(arrive_count=128)
-            bar_0 = T.alloc_barrier(arrive_count=448)
-            bar_1 = T.alloc_barrier(arrive_count=256)
-            _bar_2 = T.alloc_barrier(arrive_count=128)
+            bar_h_ready = T.alloc_barrier(arrive_count=128)
+            bar_h_free = T.alloc_barrier(arrive_count=32)
+            bar_g_ready = T.alloc_barrier(arrive_count=128)
+            bar_g_free = T.alloc_barrier(arrive_count=128)
             bar_3 = T.alloc_barrier(arrive_count=256)
             bar_4 = T.alloc_barrier(arrive_count=256)
-            bar_5 = T.alloc_barrier(arrive_count=288)
+            bar_5 = T.alloc_barrier(arrive_count=256)
+            bar_o_tmem_free = T.alloc_barrier(arrive_count=128)
+            bar_o_ready = T.alloc_barrier(arrive_count=128)
+            bar_o_free = T.alloc_barrier(arrive_count=32)
 
             T.use_swizzle(10)
 
             tx = T.get_thread_binding()
 
             PRODUCER_NREG = 72
-            CONSUMER_V_NREG = 128
             CONSUMER_S_NREG = 168
+            CONSUMER_V_NREG = 128
             CONSUMER_O_NREG = 128
 
             if tx < 128:
@@ -262,15 +265,10 @@ def tilelang_fused_chunk_gdr_fwd(
                     else:
                         T.clear(h_fragment)
 
-                # Main Loop
-                for i_s in T.serial(num_iters):
-                    # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
-
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
-                    # S4[S] S
+                # Pre-publish initial S into h_shared so U = K @ S and O = Q @ S
+                # launch immediately without stalling on Consumer_S or the store
+                # warp; steady state overlaps L-half publication with tcbar_5b.
+                if num_iters > 0:
                     if block_DV == 128:
                         if state_v_first:
                             for j_v, j_k in T.Parallel(64, DK):
@@ -285,12 +283,13 @@ def tilelang_fused_chunk_gdr_fwd(
                     else:
                         T.copy(h_fragment, h_shared)
                     T.fence_proxy_async()
-                    T.barrier_arrive(bar_1)
+                    T.barrier_arrive(bar_h_ready)
 
-                    # [STAGE 0] 1, 2, 3, 4
-                    T.barrier_wait(bar_1, i_s % 2)
-                    # S = g_last * S
-                    g_last_local[0] = g_exp_shared[block_S - 1]
+                # Main Loop
+                for i_s in T.serial(num_iters):
+                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
+                    # Compute scalar g_last directly without waiting on Consumer_V.
+                    g_last_local[0] = T.exp2(g_shared[i_s % 2, block_S - 1] * 1.442695)
                     if block_DV == 128:
                         if state_v_first:
                             for j_v, j_k in T.Parallel(64, DK):
@@ -302,7 +301,6 @@ def tilelang_fused_chunk_gdr_fwd(
                                 h_fragment_L[j_k, j_v] *= g_last_local[0]
                             for j_k, j_v in T.Parallel(DK, 64):
                                 h_fragment_R[j_k, j_v] *= g_last_local[0]
-                        T.sync_threads(100, 128)
                         T.copy(h_fragment_L, h_tmem_L)
                         T.copy(h_fragment_R, h_tmem_R)
                     else:
@@ -315,21 +313,44 @@ def tilelang_fused_chunk_gdr_fwd(
                         T.copy(h_fragment, h_tmem)
                     T.barrier_arrive(bar_5)
 
-                    # [STAGE 0] 5
+                    # [STAGE 0] 5: drain updated S from TMEM and pre-publish next h_shared
                     if block_DV == 128:
                         T.barrier_wait(tcbar_5a, i_s % 2)
+                        T.tcgen05_after_thread_sync()
+                        T.copy(h_tmem_L, h_fragment_L)
+                        if i_s + 1 < num_iters:
+                            if store_h:
+                                T.barrier_wait(bar_h_free, i_s % 2)
+                            if state_v_first:
+                                for j_v, j_k in T.Parallel(64, DK):
+                                    h_shared[j_v, j_k] = h_fragment_L[j_v, j_k]
+                            else:
+                                for j_k, j_v in T.Parallel(DK, 64):
+                                    h_shared[j_k, j_v] = h_fragment_L[j_k, j_v]
                         T.barrier_wait(tcbar_5b, i_s % 2)
+                        T.tcgen05_after_thread_sync()
+                        T.barrier_arrive(data_is_free[i_s % 2])
+                        T.copy(h_tmem_R, h_fragment_R)
+                        if i_s + 1 < num_iters:
+                            if state_v_first:
+                                for j_v, j_k in T.Parallel(64, DK):
+                                    h_shared[j_v + 64, j_k] = h_fragment_R[j_v, j_k]
+                            else:
+                                for j_k, j_v in T.Parallel(DK, 64):
+                                    h_shared[j_k, j_v + 64] = h_fragment_R[j_k, j_v]
+                            T.fence_proxy_async()
+                            T.barrier_arrive(bar_h_ready)
                     else:
                         T.barrier_wait(tcbar_5, i_s % 2)
-                    T.tcgen05_after_thread_sync()
-
-                    T.barrier_arrive(data_is_free[i_s % 2])
-
-                    if block_DV == 128:
-                        T.copy(h_tmem_L, h_fragment_L)
-                        T.copy(h_tmem_R, h_fragment_R)
-                    else:
+                        T.tcgen05_after_thread_sync()
+                        T.barrier_arrive(data_is_free[i_s % 2])
                         T.copy(h_tmem, h_fragment)
+                        if i_s + 1 < num_iters:
+                            if store_h:
+                                T.barrier_wait(bar_h_free, i_s % 2)
+                            T.copy(h_fragment, h_shared)
+                            T.fence_proxy_async()
+                            T.barrier_arrive(bar_h_ready)
 
                 # Store final S
                 if need_store_final_state:
@@ -353,10 +374,7 @@ def tilelang_fused_chunk_gdr_fwd(
                 for i_s in T.serial(num_iters):
                     # [STAGE 0]
                     T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
-
-                    # [STAGE 0] 0
-                    T.barrier_wait(bar_0, i_s % 2)
+                    T.barrier_wait(bar_g_free, (i_s + 1) % 2)
                     # Precompute g, g_last/g
                     for j_s in T.Parallel(block_S):
                         g_exp_shared[j_s] = T.exp2(g_shared[i_s % 2, j_s] * 1.442695)
@@ -372,10 +390,11 @@ def tilelang_fused_chunk_gdr_fwd(
                             ),
                             0.0,
                         )
-                    T.barrier_arrive(bar_1)
+                    T.barrier_arrive(bar_g_ready)
 
                     # [STAGE 0] 2
                     T.barrier_wait(tcbar_1, i_s % 2)
+                    T.tcgen05_after_thread_sync()
                     T.copy(v_tmem, u_fragment)
                     T.sync_threads(101, 128)
                     # W = V - g * U
@@ -391,6 +410,7 @@ def tilelang_fused_chunk_gdr_fwd(
 
                     # [STAGE 0] 3
                     T.barrier_wait(tcbar_3, i_s % 2)
+                    T.tcgen05_after_thread_sync()
                     T.copy(v_tmem, v_fragment)
                     T.sync_threads(101, 128)
                     # S2[2] Vd
@@ -407,8 +427,6 @@ def tilelang_fused_chunk_gdr_fwd(
                     T.fence_proxy_async()
                     T.barrier_arrive(bar_5)
 
-                    T.barrier_wait(bar_5, i_s % 2)
-
                     T.barrier_arrive(data_is_free[i_s % 2])
 
             elif tx < 384:
@@ -416,12 +434,8 @@ def tilelang_fused_chunk_gdr_fwd(
 
                 # Main Loop
                 for i_s in T.serial(num_iters):
-                    # [STAGE 0]
-                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
-                    T.barrier_arrive(bar_0)
-
                     # [STAGE 0] 0, 1
-                    T.barrier_wait(bar_0, i_s % 2)
+                    T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
                     # G = Lower(diag(g) @ I @ diag(1/g))
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         g_fragment[j_s, j_t] = (
@@ -443,10 +457,16 @@ def tilelang_fused_chunk_gdr_fwd(
                         a_fragment[j_s, j_t] *= b_shared[i_s % 2, j_t]
                     for j_s, j_t in T.Parallel(block_S, block_S):
                         a_shared[i_s % 2, j_s, j_t] = a_fragment[j_s, j_t]
+                    # Vd = Ag @ W only depends on a_shared (Ag) and v_shared (W),
+                    # not on Pg or tcbar_2; release bar_3 immediately so tcbar_3
+                    # overlaps with Pg and O = s*g*O.
+                    T.fence_proxy_async()
+                    T.barrier_arrive(bar_3)
 
                     # [STAGE 0] 2
                     # Pg = s * G * P
                     T.barrier_wait(tcbar_0, i_s % 2)
+                    T.tcgen05_after_thread_sync()
                     T.copy(p_tmem, p_fragment)
                     T.sync_threads(102, 128)
                     for j_s, j_t in T.Parallel(block_S, block_S):
@@ -454,43 +474,44 @@ def tilelang_fused_chunk_gdr_fwd(
                     # S1[1] Pg
                     T.copy(p_fragment, p_shared)
                     T.fence_proxy_async()
-                    T.barrier_wait(tcbar_2, i_s % 2)
-                    T.tcgen05_after_thread_sync()
-                    T.barrier_arrive(bar_3)
 
                     # [STAGE 0] 3
                     # O = s * g * O
+                    T.barrier_wait(tcbar_2, i_s % 2)
+                    T.tcgen05_after_thread_sync()
+                    T.barrier_wait(bar_g_ready, i_s % 2)
                     T.copy(o_tmem, o_fragment)
                     T.sync_threads(102, 128)
                     for j_s, j_v in T.Parallel(block_S, block_DV):
                         o_fragment[j_s, j_v] *= scale * g_exp_shared[j_s]
                     T.sync_threads(102, 128)
+                    T.barrier_arrive(bar_g_free)
                     T.copy(o_fragment, o_tmem)
                     T.barrier_arrive(bar_4)
 
-                    # [STAGE 0] 4
+                    # [STAGE 0] 4, 5: drain o_tmem immediately without waiting on bar_5
                     T.barrier_wait(tcbar_4, i_s % 2)
-
-                    # [STAGE 0] 5
-                    T.barrier_wait(bar_5, i_s % 2)
-                    # S2[S] O
+                    T.tcgen05_after_thread_sync()
                     T.copy(o_tmem, o_fragment)
                     T.sync_threads(102, 128)
+                    T.barrier_arrive(bar_o_tmem_free)
+
+                    T.barrier_wait(bar_o_free, (i_s + 1) % 2)
                     T.copy(o_fragment, o_shared)
                     T.fence_proxy_async()
+                    T.barrier_arrive(bar_o_ready)
 
                     T.barrier_arrive(data_is_free[i_s % 2])
-
-                T.barrier_arrive(bar_o)
 
             else:
                 T.set_max_nreg(PRODUCER_NREG, 0)
 
                 if tx < TCGEN_PRODUCER_END:
                     for i_s in T.serial(num_iters):
-                        T.barrier_arrive(bar_0)
-
-                        T.barrier_wait(bar_0, i_s % 2)
+                        # Issue P = Q @ K^T immediately on data_is_ready without
+                        # waiting for h_shared, overlapping it with Consumer_S
+                        # finishing R-half publication.
+                        T.barrier_wait(data_is_ready[i_s % 2], (i_s // 2 + 0) % 2)
                         # P = Q K^T
                         T.tcgen05_gemm(
                             q_shared[i_s % 2, :, :],
@@ -501,8 +522,9 @@ def tilelang_fused_chunk_gdr_fwd(
                             mbar=tcbar_0,
                             use_2cta=False,
                         )
-
-                        T.barrier_wait(bar_1, i_s % 2)
+                        # Wait for pre-published h_shared, then issue U = K @ S
+                        # first to wake Consumer_V early on the critical path.
+                        T.barrier_wait(bar_h_ready, i_s % 2)
                         # U = K @ S
                         T.tcgen05_gemm(
                             k_shared[i_s % 2, :, :],
@@ -513,7 +535,8 @@ def tilelang_fused_chunk_gdr_fwd(
                             mbar=tcbar_1,
                             use_2cta=False,
                         )
-                        # O = Q @ S
+                        # O = Q @ S (only wait for Consumer_O to drain prior o_tmem)
+                        T.barrier_wait(bar_o_tmem_free, (i_s + 1) % 2)
                         T.tcgen05_gemm(
                             q_shared[i_s % 2, :, :],
                             h_shared,
@@ -762,78 +785,58 @@ def tilelang_fused_chunk_gdr_fwd(
 
                 else:
                     for i_s in T.serial(num_unmasked_iters):
-                        right = seq_start_idx + i_s * block_S
-                        left = right - block_S
+                        left = seq_start_idx + i_s * block_S
+                        right = left + block_S
 
-                        T.barrier_arrive(bar_0)
-
-                        T.barrier_wait(bar_0, i_s % 2)
-                        # Store O
-                        if i_s > 0 and store_o:
-                            T.copy(
-                                o_shared,
-                                o[batch_idx, left:right, bh, DV_start:DV_end],
-                            )
-                        T.barrier_arrive(bar_5)
-
-                        T.barrier_wait(bar_1, i_s % 2)
-                        # Store S
+                        # Store S (h_shared arrives at the start of chunk i_s)
                         if store_h:
+                            T.barrier_wait(bar_h_ready, i_s % 2)
                             if state_v_first:
                                 T.copy(
                                     h_shared,
                                     h[batch_idx, chunk_start_idx + i_s, bh, DV_start:DV_end, 0:DK],
-                                    disable_tma=True,
                                 )
                             else:
                                 T.copy(
                                     h_shared,
                                     h[batch_idx, chunk_start_idx + i_s, bh, 0:DK, DV_start:DV_end],
-                                    disable_tma=True,
                                 )
+                            T.barrier_arrive(bar_h_free)
 
-                    if num_unmasked_iters < num_iters:
-                        seq_split_idx = seq_start_idx + num_unmasked_iters * block_S
-                        chunk_split_idx = chunk_start_idx + num_unmasked_iters
-                        right = seq_split_idx
-                        left = right - block_S
-
-                        T.barrier_arrive(bar_0)
-
-                        T.barrier_wait(bar_0, num_unmasked_iters % 2)
-                        # Store O
-                        if num_unmasked_iters > 0 and store_o:
+                        # Store O (o_shared arrives right after tcbar_4 of chunk i_s)
+                        T.barrier_wait(bar_o_ready, i_s % 2)
+                        if store_o:
                             T.copy(
                                 o_shared,
                                 o[batch_idx, left:right, bh, DV_start:DV_end],
                             )
-                        T.barrier_arrive(bar_5)
+                        T.barrier_arrive(bar_o_free)
 
-                        T.barrier_wait(bar_1, num_unmasked_iters % 2)
-                        # Store S
+                    if num_unmasked_iters < num_iters:
+                        seq_split_idx = seq_start_idx + num_unmasked_iters * block_S
+                        chunk_split_idx = chunk_start_idx + num_unmasked_iters
+
                         if store_h:
+                            T.barrier_wait(bar_h_ready, num_unmasked_iters % 2)
                             if state_v_first:
                                 T.copy(
                                     h_shared,
                                     h[batch_idx, chunk_split_idx, bh, DV_start:DV_end, 0:DK],
-                                    disable_tma=True,
                                 )
                             else:
                                 T.copy(
                                     h_shared,
                                     h[batch_idx, chunk_split_idx, bh, 0:DK, DV_start:DV_end],
-                                    disable_tma=True,
                                 )
+                            T.barrier_arrive(bar_h_free)
 
-                    seq_split_idx = seq_start_idx + (num_iters - 1) * block_S
-
-                    # Store O
-                    T.barrier_wait(bar_o, 0)
-                    if store_o and num_iters > 0:
-                        for j_s, j_v in T.Parallel(block_S, block_DV):
-                            if seq_split_idx + j_s < seq_end_idx:
-                                o[batch_idx, seq_split_idx + j_s, bh, DV_start + j_v] = \
-                                    o_shared[j_s, j_v]
+                        T.barrier_wait(bar_o_ready, num_unmasked_iters % 2)
+                        if store_o:
+                            for j_s, j_v in T.Parallel(block_S, block_DV):
+                                if seq_split_idx + j_s < seq_end_idx:
+                                    o[batch_idx, seq_split_idx + j_s, bh, DV_start + j_v] = \
+                                        o_shared[j_s, j_v]
+                        T.barrier_arrive(bar_o_free)
 
                     # Clear the full padding tail, not just the last chunk's remaining rows.
                     # Bulk-store a zeroed smem tile via TMA; one instruction per chunk
