@@ -155,7 +155,14 @@ def tilelang_kkt_solve(
         b_shared = T.alloc_shared((block_S,), dtype=accum_dtype)
         a_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
         a_output = T.alloc_fragment((block_S, block_S), dtype=qkva_dtype)
-        a_shared = T.alloc_shared((block_S, block_S + 4), dtype=accum_dtype)
+        # For block_S=64, use an FP16 workspace (padded by 8 elements = 16 B)
+        # so k_shared + a_shared drops from 33.7 KB to 25.5 KB, unlocking the
+        # target 8 CTAs/SM occupancy on Hopper SM90 and avoiding FP32->FP16
+        # casts on shared-memory loads in merge_inverse_blocks. For block_S=32,
+        # FP32 already fits >=8 CTAs/SM (12.6 KB total).
+        a_smem_dtype = "float16" if block_S == 64 else accum_dtype
+        a_smem_pad = 8 if block_S == 64 else 4
+        a_shared = T.alloc_shared((block_S, block_S + a_smem_pad), dtype=a_smem_dtype)
         a8i_row = T.alloc_local((8,), dtype=accum_dtype)
         a8i_scale = T.alloc_local((1,), dtype=accum_dtype)
 
@@ -189,12 +196,11 @@ def tilelang_kkt_solve(
 
         # A = I + StrictLower(diag(beta) @ K @ K^T).
         for j_s, j_t in T.Parallel(block_S, block_S):
-            a_fragment[j_s, j_t] = T.if_then_else(
-                j_s > j_t, a_fragment[j_s, j_t] * b_shared[j_s],
-                T.if_then_else(j_s == j_t, 1, 0),
+            a_shared[j_s, j_t] = T.if_then_else(
+                j_s > j_t,
+                a_fragment[j_s, j_t] * b_shared[j_s],
+                T.if_then_else(j_s == j_t, 1.0, 0.0),
             )
-        for j_s, j_t in T.Parallel(block_S, block_S):
-            a_shared[j_s, j_t] = a_fragment[j_s, j_t]
         T.sync_threads()
 
         # Diagonal (block_S / 8) x 8x8 inverses, one row per thread.
