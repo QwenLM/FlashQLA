@@ -59,17 +59,17 @@ def detect_arch() -> str | None:
 ARCH = detect_arch()
 
 ARCH_CAPS: dict[str, dict] = {
-    "M890P": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM90": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM100": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM103": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM120": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True),
-    "SM121": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True),
+    "M890P": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True, verify=False),
+    "SM90": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True, verify=True),
+    "SM100": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True, verify=True),
+    "SM103": dict(chunk_size=64, bwd=True, intra=True, inter=True, inter_intra=True, verify=True),
+    "SM120": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True, verify=False),
+    "SM121": dict(chunk_size=32, bwd=True, intra=True, inter=True, inter_intra=True, verify=False),
 }
 
 # Used when the arch is unknown (no GPU / detection failed). Everything is off, so
 # capability-gated tests skip rather than fail with a confusing kernel error.
-_UNKNOWN_CAPS = dict(chunk_size=None, bwd=False, intra=False, inter=False, inter_intra=False)
+_UNKNOWN_CAPS = dict(chunk_size=None, bwd=False, intra=False, inter=False, inter_intra=False, verify=False)
 
 
 def caps(arch: str | None = None) -> dict:
