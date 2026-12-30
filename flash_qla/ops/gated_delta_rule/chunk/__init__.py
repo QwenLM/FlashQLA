@@ -7,6 +7,7 @@ from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compu
 from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
 
 compute_version = _compute_version()
+_IS_M890P = is_ppu() and compute_version == "8.9"
 
 # `aggregate_card_state` is only needed by combined inter+intra CP. SM90/SM100/SM103
 # use a dedicated forward h/M aggregation kernel
@@ -15,11 +16,11 @@ compute_version = _compute_version()
 # Correction kernels read gathered buffers via slots for either inter-card layout.
 # The selected architecture determines slot-scan support; SM120/SM121 retain
 # their unpack/reindex fallback.
-if is_ppu() and compute_version == "8.9":
+if _IS_M890P:
     # For ZW-M890 series
     from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
-    from .ppu import fused_gdr_dh, aggregate_card_state
+    from .ppu import fused_gdr_dh, aggregate_card_state, grouped_l2norm_bwd
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
 elif compute_version == "9.0":
@@ -48,6 +49,16 @@ from .cp import (
 )
 
 from flash_qla.utils import input_guard
+
+
+def _can_fuse_qk_norm(dtype, Hg, H, K):
+    return (
+        _IS_M890P
+        and dtype == torch.bfloat16
+        and K == 128
+        and H > Hg > 0
+        and H % Hg == 0
+    )
 
 
 def _auto_intra_cp_context(k, v, cu_seqlens, auto_cp, is_train,
@@ -161,6 +172,16 @@ def chunk_gated_delta_rule_bwd(
     cp_cache=None,
     cp_context=None,
 ):
+    return _chunk_gated_delta_rule_bwd(
+        q, k, v, g, beta, A, do, dht, scale, initial_state, cu_seqlens,
+        state_v_first, auto_cp, cp_cache, cp_context,
+    )
+
+
+def _chunk_gated_delta_rule_bwd(
+    q, k, v, g, beta, A, do, dht, scale, initial_state, cu_seqlens,
+    state_v_first, auto_cp, cp_cache, cp_context, *, qk_rstd=None,
+):
     if fused_gdr_bwd is None:
         raise NotImplementedError(
             "Backward pass is not implemented for this architecture."
@@ -207,7 +228,10 @@ def chunk_gated_delta_rule_bwd(
             dh0[0] = 0
 
     Hg, H = k.shape[-2], v.shape[-2]
-    if Hg < H:
+    if qk_rstd is not None:
+        dq = grouped_l2norm_bwd(q, qk_rstd[0], dq)
+        dk = grouped_l2norm_bwd(k, qk_rstd[1], dk)
+    elif Hg < H:
         dq = group_reduce_vector(dq, Hg)
         dk = group_reduce_vector(dk, Hg)
     assert dg.dtype == torch.float32, "dg should be fp32"
@@ -289,7 +313,16 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
     def backward(ctx, do: torch.Tensor, dht: torch.Tensor):
         q, k, q_rstd, k_rstd, v, g, beta, A, initial_state, cu_seqlens = ctx.saved_tensors
 
-        dq, dk, dv, db, dg, dh0 = chunk_gated_delta_rule_bwd(
+        fuse_qk = (
+            ctx.use_qk_l2norm_in_kernel
+            and _can_fuse_qk_norm(q.dtype, q.shape[-2], v.shape[-2], q.shape[-1])
+            and q.numel() > 0
+            and q.shape == k.shape
+            and q.is_contiguous()
+            and k.is_contiguous()
+            and v.is_contiguous()
+        )
+        dq, dk, dv, db, dg, dh0 = _chunk_gated_delta_rule_bwd(
             q=q,
             k=k,
             v=v,
@@ -305,9 +338,10 @@ class ChunkGatedDeltaRuleFunction(torch.autograd.Function):
             auto_cp=ctx.autocp,
             cp_cache=ctx.cp_cache,
             cp_context=ctx.cp_context,
+            qk_rstd=(q_rstd, k_rstd) if fuse_qk else None,
         )
 
-        if ctx.use_qk_l2norm_in_kernel:
+        if ctx.use_qk_l2norm_in_kernel and not fuse_qk:
             dq = l2norm_bwd(q, q_rstd, dq)
             dk = l2norm_bwd(k, k_rstd, dk)
 
