@@ -20,16 +20,20 @@ if is_ppu() and compute_version == "8.9":
     from .ppu import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .ppu import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states
     from .ppu import fused_gdr_dh, aggregate_card_state
+    gdn_verify_fwd = None
+    gdn_reconstruct_state = None
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
 elif compute_version == "9.0":
     from .hopper import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .hopper import gdn_verify_fwd, gdn_reconstruct_state
     from .hopper import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .hopper.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
     _CP_SUPPORTS_SLOT_SCAN = True
 elif compute_version in ["10.0", "10.3"]:
     from .blackwell import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
+    from .blackwell import gdn_verify_fwd, gdn_reconstruct_state
     from .blackwell import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
     CHUNK_SIZE = 64
@@ -38,6 +42,8 @@ elif compute_version in ["12.0", "12.1"]:
     from .blackwell_sm120 import fused_gdr_fwd, fused_gdr_bwd, fused_gdr_h, kkt_solve
     from .blackwell_sm120 import get_warmup_chunks, get_warmup_chunks_bidi, correct_initial_states, correct_terminal_states, aggregate_card_state
     from .blackwell_sm120.cp_bwd import fused_gdr_dh_ws as fused_gdr_dh
+    gdn_verify_fwd = None
+    gdn_reconstruct_state = None
     CHUNK_SIZE = 32
     _CP_SUPPORTS_SLOT_SCAN = False
 else:
