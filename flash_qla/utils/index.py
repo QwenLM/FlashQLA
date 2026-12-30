@@ -128,12 +128,18 @@ def _fallback_prepare_chunk_indices(
     return copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype)
 
 
-def _needs_ppu_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
-    from . import is_ppu
+def _needs_fwd_chunk_counts(cu_seqlens: torch.Tensor) -> bool:
+    from . import compute_version, is_ppu
 
-    # The PPU selector needs ordered lengths only for H > P/4 and H * n <= P.
-    # A single sequence already has its length in total_chunks.
-    return 2 <= cu_seqlens.numel() - 1 <= 3 and is_ppu()
+    n_seqs = cu_seqlens.numel() - 1
+    if n_seqs < 2:
+        return False
+    # PPU only reconsiders H > P/4 and H * n <= P (at most 3 partitions).
+    if is_ppu():
+        return n_seqs <= 3
+    # Blackwell SM100/SM103 uses ordered chunk counts for multi-sequence packs
+    # in the single-DV128-wave / multi-DV64-wave regime (e.g., B=2..16).
+    return n_seqs <= 16 and compute_version() in ("10.0", "10.3")
 
 
 @tensor_cache
@@ -145,8 +151,8 @@ def _fallback_prepare_chunk_offsets(
     num_chunks_per_seq = (seqlens + chunk_size - 1) // chunk_size
     chunk_offsets = torch.zeros_like(cu_seqlens)
     chunk_offsets[1:] = torch.cumsum(num_chunks_per_seq, dim=0)
-    if _needs_ppu_chunk_counts(cu_seqlens):
-        # Reuse the total's host transfer for the ordered PPU forward workload.
+    if _needs_fwd_chunk_counts(cu_seqlens):
+        # Reuse the total's host transfer for ordered forward workload selection.
         counts = tuple(copy_to_host(num_chunks_per_seq).tolist())
         return chunk_offsets, sum(counts), counts
     return chunk_offsets, copy_to_host(chunk_offsets[-1]).item(), ()
@@ -209,7 +215,7 @@ def prepare_varlen_metadata(
         total_chunks=int(offsets[-1]),
         chunk_indices=copy_to_device(indices, cu_seqlens.device, dtype=cu_seqlens.dtype, non_blocking=True),
         cp_context=cp_context,
-        chunk_counts=tuple(chunk_counts) if _needs_ppu_chunk_counts(cu_seqlens) else (),
+        chunk_counts=tuple(chunk_counts) if _needs_fwd_chunk_counts(cu_seqlens) else (),
     )
     return cu_seqlens
 

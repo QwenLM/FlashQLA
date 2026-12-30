@@ -329,3 +329,31 @@ def test_auto_cp_decision(varlen):
         k32, v32, cu_for(T), auto_cp=True, is_train=True, force_intra_cp=True,
     )
     assert ctx.is_intra and not ctx.is_inter
+
+
+@pytest.mark.parametrize("P", [148, 152], ids=["b200", "gb200"])
+@pytest.mark.parametrize(
+    "H, runs, expected",
+    [
+        # Equal-length packs where grid=96 spills into 2 waves at DV64 -> pick DV128.
+        pytest.param(48, ((256, 1), (256, 1)), 128, id="H48-16k+16k"),
+        pytest.param(48, ((64, 1), (64, 1)), 128, id="H48-4k+4k"),
+        pytest.param(24, ((128, 1),) * 4, 128, id="H24-8kx4"),
+        pytest.param(24, ((32, 1),) * 4, 128, id="H24-2kx4"),
+        # Ragged packs where DV64 hides the short sequence behind the long one -> pick DV64.
+        pytest.param(64, ((448, 1), (64, 1)), 64, id="H64-28k+4k"),
+        pytest.param(64, ((64, 1), (448, 1)), 64, id="H64-4k+28k"),
+        pytest.param(48, ((448, 1), (64, 1)), 64, id="H48-28k+4k"),
+        pytest.param(48, ((384, 1), (128, 1)), 64, id="H48-24k+8k"),
+        # Near the crossover (~1.33x): retain calibrated default.
+        pytest.param(48, ((128, 1), (384, 1)), 64, id="H48-8k+24k-deadband"),
+        # Equal-length H=64 B=2 (grid=128) stays DV128; single seq H=64 stays DV64.
+        pytest.param(64, ((256, 1), (256, 1)), 128, id="H64-16k+16k"),
+        pytest.param(64, ((512, 1),), 64, id="H64-1x32k"),
+    ],
+)
+def test_blackwell_fwd_dv_selection(P, H, runs, expected):
+    from flash_qla.ops.gated_delta_rule.chunk.cp.autocp.launch import blackwell_fwd_dv
+
+    n_part = sum(count for _, count in runs)
+    assert blackwell_fwd_dv(H, n_part, P, runs) == expected
