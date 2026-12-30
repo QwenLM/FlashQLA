@@ -59,10 +59,36 @@ class Rule:
     pick: Callable[[LaunchShape], int]
 
 
+@functools.lru_cache(maxsize=256)
+def blackwell_fwd_dv(
+    H: int, n_part: int, P: int, runs: tuple[tuple[int, int], ...] = (),
+) -> int:
+    """Pick an SM100/SM103 forward DV tile from ordered (chunks, repetitions) runs."""
+    grid = H * n_part
+    default = 128 if grid >= int(FWD_TARGET_FRAC * P) else 64
+    # Only reconsider the single-DV128-wave / multi-DV64-wave regime.
+    if 2 * grid <= P or grid > P or not runs:
+        return default
+
+    depth128 = max((d for d, _ in runs), default=0)
+    if depth128 == 0:
+        return default
+
+    from .utils import schedule_depth
+
+    # SM100 DV128 is ~1.34x slower per chunk than DV64; switch decisively outside
+    # the [1.2, 1.5] deadband around the crossover.
+    depth64 = schedule_depth(runs, 2 * H, P)
+    if depth64 >= 1.5 * depth128:
+        return 128
+    if depth64 <= 1.2 * depth128:
+        return 64
+    return default
+
+
 _BLACKWELL_FWD = Rule(
     (64, 128),
-    # blackwell/fused_fwd.py:861-864
-    lambda shape: 128 if shape.grid >= int(FWD_TARGET_FRAC * shape.P) else 64,
+    lambda shape: blackwell_fwd_dv(shape.H, shape.n_part, shape.P, shape.fwd_runs),
 )
 
 

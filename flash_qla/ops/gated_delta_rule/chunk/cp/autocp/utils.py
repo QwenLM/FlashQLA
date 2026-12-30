@@ -250,11 +250,15 @@ def struct_features(chunks, S: int, H: int, P: int, warmup_per_head,
             bwd.append((0, copies))
 
     runs = {"fb": fb, "co": co, "prep": prep, "bwd": bwd}
-    # As in prepare_chunk_layout, H > P/4 and H * n_part <= P imply at most
-    # three partitions. Keep larger packs out of the PPU launch cache.
+    # PPU only reconsiders H > P/4 and H * n_part <= P (n_part <= 3);
+    # Blackwell SM100/SM103 also handles multi-sequence packs up to 16 sequences.
+    use_runs = (
+        (backend == "ppu" and n_part <= 3)
+        or (backend == "blackwell" and 2 <= n_part <= 16)
+    )
     shape = LaunchShape(
         H=H, n_part=n_part, P=P, n_raw=len(chunks),
-        fwd_runs=tuple(fb) if backend == "ppu" and n_part <= 3 else (),
+        fwd_runs=tuple(fb) if use_runs else (),
     )
     memo: dict[tuple[str, int], float] = {}
     depths: dict[str, float] = {}
