@@ -38,6 +38,30 @@ CONFIGS = [
     pytest.param(1, 128, 4, 4, True, [0, 47, 128], True, False, id="vl-subchunk"),
     pytest.param(1, 4096, 4, 4, True, [0, 517, 883, 1010, 3767, 4096], True, False, id="vl-disparate"),
     pytest.param(1, 4096, 16, 32, True, [0, 410, 841, 1135, 2126, 2512, 4096], True, False, id="vl-gqa"),
+    pytest.param(
+        1,
+        4096,
+        16,
+        32,
+        True,
+        [0, 63, 190, 445, 1020, 1787, 4088],
+        True,
+        False,
+        id="vl-scan-order",
+        marks=pytest.mark.m890p,
+    ),
+    pytest.param(
+        1,
+        5760,
+        16,
+        32,
+        True,
+        [0, 2299, 3889, 5348, 5727],
+        True,
+        False,
+        id="vl-interleaved-heads",
+        marks=pytest.mark.m890p,
+    ),
     pytest.param(1, 256, 4, 4, True, [0, 73, 115, 209], True, False, id="vl-padded"),
     pytest.param(1, 128, 4, 4, True, [0, 64, 64, 128], True, False, id="vl-empty-doc"),
     # T=1000 leaves a 40-row tail tile across block_DV 64/64/128
@@ -481,6 +505,84 @@ def test_bwd_deterministic(
         assert_relative(db_i, db_ref, f"db iter {i}")
         if dht_ref is not None:
             assert_relative(dh0_i, dh0_ref, f"dh0 iter {i}")
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
+@pytest.mark.parametrize("dtype", [torch.int32, torch.int64])
+def test_ppu_scan_layout(dtype):
+    from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import (
+        prefetch_scan_counts,
+        prepare_scan_layout,
+        scan_offsets,
+    )
+    from flash_qla.utils.index import prepare_varlen_metadata
+
+    bounds = torch.tensor([0, 63, 190, 445, 1020, 1787, 4088], dtype=dtype)
+    cu = bounds.to(DEVICE)
+    offsets, total, counts = prepare_scan_layout(cu, 64)
+    assert offsets.tolist() == [0, 1, 3, 7, 16, 28, 64]
+    assert total == 64 and counts == (1, 2, 4, 9, 12, 36)
+
+    prepare_varlen_metadata(cu, bounds)
+    prepared, prepared_total, _ = prepare_scan_layout(cu, 64)
+    assert prepared_total == total
+    prefetch_scan_counts(prepared)
+    torch.cuda.current_stream().synchronize()
+    scheduled, used = scan_offsets(prepared, (), 32)
+    assert used
+    torch.testing.assert_close(scheduled, scan_offsets(offsets, counts, 32)[0])
+
+    # Warm the permutation on one stream and capture on another.
+    torch.cuda.current_stream().synchronize()
+    scan_offsets(prepared, (), 32)
+    cold = prepared.clone()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph, stream=torch.cuda.Stream()):
+        direct, cold_used = scan_offsets(cold, counts, 32)
+        replay, warm_used = scan_offsets(prepared, (), 32)
+    assert direct is cold and not cold_used
+    assert warm_used
+    graph.replay()
+    torch.testing.assert_close(replay, scheduled)
+
+
+@pytest.mark.gpu
+@pytest.mark.m890p
+def test_packed_scan_order():
+    from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import (
+        _scan_order,
+        scan_offsets,
+    )
+
+    counts = (1, 2, 4, 9, 12, 36)
+    offsets = torch.tensor([0, 1, 3, 7, 16, 28, 64], dtype=torch.int32, device=DEVICE)
+    scans, reordered = scan_offsets(offsets, counts, 32)
+    assert reordered
+    assert torch.equal(scans[: len(offsets)], offsets)
+    assert scans[len(offsets) :].tolist() == [
+        seq * 32 + h for seq in reversed(range(len(counts))) for h in range(32)
+    ]
+    assert not _scan_order((1, 2, 5, 512), 32, 39)  # small relative gain
+    assert not _scan_order((1, 2, 3, 4), 32, 39)  # one chunk saved
+    assert not _scan_order((113, 111, 215, 75), 32, 39)  # longer final wave
+    assert not _scan_order((1, 0, 5, 24), 32, 39)
+
+
+@pytest.mark.m890p
+@pytest.mark.parametrize("counts, heads", [((36, 25, 23, 6), 32), ((41, 37, 19), 48)])
+def test_packed_head_interleaving(counts, heads):
+    from flash_qla.ops.gated_delta_rule.chunk.cp.autocp.utils import schedule_depth
+    from flash_qla.ops.gated_delta_rule.chunk.ppu.utils import _scan_order
+
+    # Both packs are already longest first. A shorter schedule requires
+    # interleaving heads without dropping or duplicating any state scan.
+    slots = 39
+    order = _scan_order(counts, heads, slots)
+    assert sorted(order) == list(range(len(counts) * heads))
+    original = schedule_depth(((n, 1) for n in counts), heads, slots)
+    planned = schedule_depth(((counts[i // heads], 1) for i in order), 1, slots)
+    assert planned < original
 
 
 @pytest.mark.gpu
