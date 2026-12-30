@@ -101,11 +101,13 @@ def tilelang_chunk_local_cumsum(
                 )
 
                 if zero_last_chunk:
-                    left = seq_start_idx + chunk_idx * block_S
-                    if batch_idx == real_batch_size - 1 and left + block_S >= seq_end_idx:
-                        for j, i in T.Parallel(block_S, H):
-                            if seq_end_idx + j < num_tokens:
-                                g_cumsum[bb, seq_end_idx + j, i] = 0
+                    # bc == num_chunks - 1 is always the final chunk of the last
+                    # non-empty sequence (even if trailing sequences are empty),
+                    # so its seq_end_idx == cu_seqlens[-1].
+                    if bc == num_chunks - 1:
+                        seq_end_i32 = T.cast(seq_end_idx, "int32")
+                        for j_pad, i in T.Parallel(num_tokens - seq_end_i32, H):
+                            g_cumsum[bb, seq_end_i32 + j_pad, i] = 0
 
     else:
 
@@ -152,13 +154,18 @@ def chunk_local_cumsum(
         is_varlen = False
     else:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        num_chunks = chunk_indices.shape[0]
         seqlen_dtype = cu_seqlens.dtype
         is_varlen = True
 
-    # zero_last_chunk is used by backward gradients.  Start from zero as the
-    # padding can be longer than the single tile required by the next TMA
-    # consumer, and the valid chunks below overwrite their complete domain.
-    g_cumsum = torch.zeros_like(g) if zero_last_chunk else torch.empty_like(g)
+    if num_chunks == 0:
+        return torch.zeros_like(g) if zero_last_chunk else torch.empty_like(g)
+
+    # All valid tokens [0, seq_end_idx) are overwritten by the chunks, and when
+    # zero_last_chunk=True in varlen mode the last chunk clears the full
+    # trailing padding [seq_end_idx, num_tokens) in-kernel, avoiding a
+    # redundant full-tensor cudaMemsetAsync (torch.zeros_like).
+    g_cumsum = torch.empty_like(g)
 
     tilelang_chunk_local_cumsum_kernel = tilelang_chunk_local_cumsum(
         H,
