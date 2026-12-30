@@ -992,3 +992,46 @@ def test_warmup_smoke(dtype):
         enable_intra=True,
         enable_inter=False,
     )
+
+
+@pytest.mark.parametrize("cu_dtype", [torch.int32, torch.int64])
+def test_chunk_local_cumsum_zero_last_chunk_edge_cases(cu_dtype):
+    from flash_qla.ops.utils import chunk_local_cumsum
+
+    device = "cuda"
+    # Large trailing padding (> chunk_size=64) and trailing empty documents
+    for cu_list in ([0, 100, 312], [0, 100, 300, 300], [0, 0, 17, 150, 220], [0, 0, 0]):
+        g = torch.randn((1, 512, 48), dtype=torch.float32, device=device)
+        cu = torch.tensor(cu_list, dtype=cu_dtype, device=device)
+        out = chunk_local_cumsum(
+            g, chunk_size=64, cu_seqlens=cu, reverse=True, zero_last_chunk=True
+        )
+        valid_end = cu_list[-1]
+        assert (out[:, valid_end:, :] == 0).all()
+        if valid_end > 0:
+            # Verify chunk-local reverse cumsum against PyTorch reference
+            for s, e in zip(cu_list[:-1], cu_list[1:]):
+                for c_start in range(s, e, 64):
+                    c_end = min(c_start + 64, e)
+                    ref_chunk = torch.flip(
+                        torch.cumsum(torch.flip(g[:, c_start:c_end, :], dims=[1]), dim=1),
+                        dims=[1],
+                    )
+                    torch.testing.assert_close(
+                        out[:, c_start:c_end, :], ref_chunk, rtol=1e-5, atol=1e-5
+                    )
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_group_reduce_vector_pair_parity(dtype):
+    from flash_qla.ops.utils import group_reduce_vector, group_reduce_vector_pair
+
+    device = "cuda"
+    for B, T_len, Hg, H, D in [(1, 200, 16, 48, 128), (2, 137, 8, 32, 128)]:
+        dq = torch.randn((B, T_len, H, D), dtype=dtype, device=device)
+        dk = torch.randn((B, T_len, H, D), dtype=dtype, device=device)
+        dq_ref = group_reduce_vector(dq, Hg)
+        dk_ref = group_reduce_vector(dk, Hg)
+        dq_got, dk_got = group_reduce_vector_pair(dq, dk, Hg)
+        torch.testing.assert_close(dq_got, dq_ref, rtol=0, atol=0)
+        torch.testing.assert_close(dk_got, dk_ref, rtol=0, atol=0)

@@ -4,7 +4,7 @@
 import torch
 
 from flash_qla.utils import l2norm_fwd, l2norm_bwd, prepare_chunk_offsets, compute_version as _compute_version, is_ppu
-from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
+from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector, group_reduce_vector_pair
 
 compute_version = _compute_version()
 
@@ -208,8 +208,7 @@ def chunk_gated_delta_rule_bwd(
 
     Hg, H = k.shape[-2], v.shape[-2]
     if Hg < H:
-        dq = group_reduce_vector(dq, Hg)
-        dk = group_reduce_vector(dk, Hg)
+        dq, dk = group_reduce_vector_pair(dq, dk, Hg)
     assert dg.dtype == torch.float32, "dg should be fp32"
     dg = chunk_local_cumsum(
         dg,

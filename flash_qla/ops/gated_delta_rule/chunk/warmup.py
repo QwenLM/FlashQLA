@@ -332,7 +332,7 @@ def _warm_cp(cfg):
 # auxiliary tilelang ops on the chunk op's path
 # ---------------------------------------------------------------------------
 def _warm_aux(cfg):
-    from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector
+    from flash_qla.ops.utils import chunk_local_cumsum, group_reduce_vector, group_reduce_vector_pair
 
     H, Hg, K = cfg.H, cfg.Hg, cfg.K
     cs, dtype, device = cfg.chunk_size, cfg.dtype, cfg.device
@@ -358,6 +358,7 @@ def _warm_aux(cfg):
     if cfg.training and Hg < H:
         buf = torch.randn(1, T, H, K, dtype=dtype, device=device)
         group_reduce_vector(buf, Hg)
+        group_reduce_vector_pair(buf, buf, Hg)
 
 
 def _warm_l2norm(cfg):
