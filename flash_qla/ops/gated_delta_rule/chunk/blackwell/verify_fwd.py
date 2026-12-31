@@ -236,6 +236,7 @@ def tilelang_gdn_verify_fwd(
                         decay_shared[j] * nv_shared[j, d]
                         - T.cast(nvd_shared[j, d], accum_dtype)
                     )
+                cum_last = cumprod_shared[block_S - 1]
                 if state_v_first:
                     # Accumulate the update transposed (NVD^T @ K) so the state
                     # tile matches the V-major layout; both the h0 read-back and
@@ -248,7 +249,6 @@ def tilelang_gdn_verify_fwd(
                         nvd_lo_shared, qk_shared[:block_S, :], sfin_fragment,
                         transpose_A=True,
                     )
-                    cum_last = cumprod_shared[block_S - 1]
                     for e, d in T.Parallel(block_DV, DK):
                         if use_initial_state:
                             sfin_fragment[e, d] += cum_last * h0[bb, bh, dv_start + e, d]
@@ -262,7 +262,6 @@ def tilelang_gdn_verify_fwd(
                         qk_shared[:block_S, :], nvd_lo_shared, sfin_fragment,
                         transpose_A=True,
                     )
-                    cum_last = cumprod_shared[block_S - 1]
                     for d, e in T.Parallel(DK, block_DV):
                         if use_initial_state:
                             sfin_fragment[d, e] += cum_last * h0[bb, bh, d, dv_start + e]
@@ -358,6 +357,14 @@ def gdn_verify_fwd(
         # The zero-state specialization never reads this argument.
         initial_state = final_state
 
+    bh_grid = batch * HV
+    if 64 <= bh_grid <= 128:
+        block_DV = 32
+    elif bh_grid <= 192:
+        block_DV = 64
+    else:
+        block_DV = 128
+
     kernel = tilelang_gdn_verify_fwd(
         HQ, HV, DK, DV, chunk_size, scale,
         accum_dtype="float32",
@@ -370,8 +377,7 @@ def gdn_verify_fwd(
         seqlen_dtype=cu_seqlens.dtype,
         use_initial_state=use_initial_state,
         store_final_state=True,
-        # Small batches need more CTAs; large batches reuse Q/K across all DV.
-        block_DV=64 if batch * HV <= 192 else 128,
+        block_DV=block_DV,
         state_only=state_only,
         store_cache=store_cache,
         use_accepted_lengths=accepted_lengths is not None,
@@ -398,6 +404,7 @@ def tilelang_gdn_reconstruct_state(
     HQ, HV, DK, DV, io_dtype, h0_dtype, ht_dtype, use_initial_state,
     block_DV=128,
     state_v_first=False,
+    tiled_state=False,
 ):
     batch = T.dynamic("batch")
     total = T.dynamic("total")
@@ -406,6 +413,12 @@ def tilelang_gdn_reconstruct_state(
     # h0/ht accesses stay contiguous and the MMA absorbs the transpose.
     state_shape = (batch, HV, DV, DK) if state_v_first else (batch, HV, DK, DV)
     state_tile = (block_DV, DK) if state_v_first else (DK, block_DV)
+    sub_K = 32
+    n_sub_k = DK // sub_K
+    sub_state_tile = (block_DV, sub_K) if state_v_first else (sub_K, block_DV)
+    frag_tile = sub_state_tile if tiled_state else state_tile
+    reuse_state_buf = use_initial_state and h0_dtype == ht_dtype
+    min_blocks = 8 if tiled_state else 4
 
     @T.prim_func
     def tilelang_gdn_reconstruct_state_kernel(
@@ -418,7 +431,7 @@ def tilelang_gdn_reconstruct_state(
         ht: T.Tensor(state_shape, ht_dtype),
     ):
         with T.Kernel(batch * HV * (DV // block_DV), threads=128) as block:
-            T.annotate_min_blocks_per_sm(4)
+            T.annotate_min_blocks_per_sm(min_blocks)
             bv = block % (DV // block_DV)
             bh = (block // (DV // block_DV)) % HV
             bb = block // ((DV // block_DV) * HV)
@@ -431,7 +444,15 @@ def tilelang_gdn_reconstruct_state(
             hi_shared = T.alloc_shared((block_S, block_DV), io_dtype)
             lo_shared = T.alloc_shared((block_S, block_DV), io_dtype)
             decay_shared = T.alloc_shared((block_S,), "float32", scope="shared")
-            state_fragment = T.alloc_fragment(state_tile, "float32")
+            if tiled_state:
+                if use_initial_state:
+                    sub_in_shared = T.alloc_shared(sub_state_tile, h0_dtype)
+                sub_out_shared = (
+                    sub_in_shared
+                    if reuse_state_buf
+                    else T.alloc_shared(sub_state_tile, ht_dtype)
+                )
+            state_fragment = T.alloc_fragment(frag_tile, "float32")
 
             # A prefix of NV depends only on that prefix, never later drafts.
             c_last = T.if_then_else(length > 0, prefix[bos + length - 1, bh], 0.0)
@@ -450,7 +471,56 @@ def tilelang_gdn_reconstruct_state(
                 hi_shared[i, d] = hi
                 lo_shared[i, d] = scaled_nv - T.cast(hi, "float32")
             decay = T.exp2(c_last * LOG2E)
-            if state_v_first:
+            if tiled_state:
+                # Stream 32-element DK slices through an 8 KiB SMEM staging
+                # buffer for coalesced/TMA HBM transfers at 8 blocks/SM.
+                for sb in T.serial(n_sub_k):
+                    k0 = sb * sub_K
+                    if state_v_first:
+                        if use_initial_state:
+                            T.copy(
+                                h0[bb, bh, dv_start:dv_start + block_DV, k0:k0 + sub_K],
+                                sub_in_shared,
+                            )
+                        T.gemm(
+                            hi_shared, k_shared[:, k0:k0 + sub_K], state_fragment,
+                            transpose_A=True, clear_accum=True,
+                        )
+                        T.gemm(
+                            lo_shared, k_shared[:, k0:k0 + sub_K], state_fragment,
+                            transpose_A=True,
+                        )
+                        if use_initial_state:
+                            for e, d in T.Parallel(block_DV, sub_K):
+                                state_fragment[e, d] += decay * T.cast(sub_in_shared[e, d], "float32")
+                        T.copy(state_fragment, sub_out_shared)
+                        T.copy(
+                            sub_out_shared,
+                            ht[bb, bh, dv_start:dv_start + block_DV, k0:k0 + sub_K],
+                        )
+                    else:
+                        if use_initial_state:
+                            T.copy(
+                                h0[bb, bh, k0:k0 + sub_K, dv_start:dv_start + block_DV],
+                                sub_in_shared,
+                            )
+                        T.gemm(
+                            k_shared[:, k0:k0 + sub_K], hi_shared, state_fragment,
+                            transpose_A=True, clear_accum=True,
+                        )
+                        T.gemm(
+                            k_shared[:, k0:k0 + sub_K], lo_shared, state_fragment,
+                            transpose_A=True,
+                        )
+                        if use_initial_state:
+                            for d, e in T.Parallel(sub_K, block_DV):
+                                state_fragment[d, e] += decay * T.cast(sub_in_shared[d, e], "float32")
+                        T.copy(state_fragment, sub_out_shared)
+                        T.copy(
+                            sub_out_shared,
+                            ht[bb, bh, k0:k0 + sub_K, dv_start:dv_start + block_DV],
+                        )
+            elif state_v_first:
                 # Accumulate the update transposed (NV^T @ K) so the state tile
                 # matches the V-major layout; the h0 read-back and the ht store
                 # then both run contiguous along DK.
@@ -516,10 +586,19 @@ def gdn_reconstruct_state(
         )
     if initial_state is None:
         initial_state = final_state
+    bh_grid = batch * HV
+    if bh_grid <= 128:
+        block_DV, tiled_state = 32, False
+    elif bh_grid <= 192:
+        block_DV, tiled_state = 64, False
+    else:
+        block_DV, tiled_state = 64, True
+
     kernel = tilelang_gdn_reconstruct_state(
         HQ, HV, DK, DV, k.dtype, initial_state.dtype, final_state.dtype,
-        use_initial_state, block_DV=64 if batch * HV <= 192 else 128,
+        use_initial_state, block_DV=block_DV,
         state_v_first=state_v_first,
+        tiled_state=tiled_state,
     )
     kernel(k, nv_cache, gate_cache, cu_seqlens, accepted_lengths,
            initial_state, final_state)
