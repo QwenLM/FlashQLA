@@ -7,9 +7,13 @@ import tilelang.language as T
 from tilelang.layout import make_ppu_swizzled_layout
 from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntrinEmitter
 
-from flash_qla.utils.index import prepare_chunk_layout
-
-from .utils import should_enable_aiu
+from .utils import (
+    prefetch_scan_counts,
+    prepare_scan_layout,
+    scan_kernels,
+    scan_offsets,
+    should_enable_aiu,
+)
 
 
 MULTI_PROCESSOR_COUNT = torch.cuda.get_device_properties().multi_processor_count
@@ -46,11 +50,13 @@ def tilelang_fused_chunk_gdr_fwd(
     state_v_first,
     block_DV=128,
     enable_aiu=False,
+    reordered=False,
 ):
     assert enable_aiu, "PPU fwd intrinsic path requires AIU copy (arch >= ppu0015)"
     assert qkva_dtype in (torch.float16, torch.bfloat16), "intrinsic path requires fp16/bf16"
 
     batch_size = T.dynamic("batch_size")
+    num_offsets = (H + 1) * batch_size + 1 if reordered else batch_size + 1
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     raw_batch_size = T.dynamic("raw_batch_size")
@@ -161,7 +167,7 @@ def tilelang_fused_chunk_gdr_fwd(
         b: T.Tensor(b_shape, dtype=b_dtype),
         h0: T.Tensor(h0_shape, dtype=h0_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
-        chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
+        chunk_offsets: T.Tensor([num_offsets], dtype=seqlen_dtype),
         cp_seq_map: T.Tensor([batch_size], dtype=seqlen_dtype),
         raw_cu_seqlens: T.Tensor([raw_batch_size + 1], dtype=seqlen_dtype),
         o: T.Tensor(o_shape, dtype=o_dtype),
@@ -170,7 +176,11 @@ def tilelang_fused_chunk_gdr_fwd(
     ):
         with T.Kernel(T.ceildiv(DV, block_DV) * batch_size * H, threads=512) as (bbhv,):
             bbh, bv = bbhv // T.ceildiv(DV, block_DV), bbhv % T.ceildiv(DV, block_DV)
-            bb, bh = bbh // H, bbh % H
+            if reordered:
+                work = T.cast(chunk_offsets[batch_size + 1 + bbh], "int32")
+                bb, bh = work // H, work % H
+            else:
+                bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
             DV_start = bv * block_DV
@@ -661,6 +671,9 @@ def tilelang_fused_chunk_gdr_fwd(
     )
 
 
+_scan_kernels = scan_kernels(tilelang_fused_chunk_gdr_fwd)
+
+
 def fused_gdr_fwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -690,6 +703,7 @@ def fused_gdr_fwd(
 
     from ..cp.autocp.launch import ppu_fwd_dv
 
+    reordered = False
     if cu_seqlens is None:
         real_batch_size = batch_size
         chunks_per_seq = tilelang.cdiv(num_tokens, chunk_size)
@@ -703,8 +717,17 @@ def fused_gdr_fwd(
         is_varlen = False
     else:
         real_batch_size = len(cu_seqlens) - 1
-        chunk_offsets, num_chunks, chunk_counts = prepare_chunk_layout(cu_seqlens, chunk_size)
-        runs = ((num_chunks, 1),) if real_batch_size == 1 else tuple((n, 1) for n in chunk_counts)
+        chunk_offsets, num_chunks, chunk_counts = prepare_scan_layout(
+            cu_seqlens, chunk_size
+        )
+        if real_batch_size == 1:
+            runs = ((num_chunks, 1),)
+        elif real_batch_size <= 3:
+            runs = tuple((n, 1) for n in chunk_counts)
+        else:
+            runs = ()
+            if real_batch_size <= 32 and not chunk_counts:
+                prefetch_scan_counts(chunk_offsets)
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
         num_chunks = num_chunks if output_h else 0
         seqlen_dtype = cu_seqlens.dtype
@@ -757,7 +780,11 @@ def fused_gdr_fwd(
 
     block_DV = ppu_fwd_dv(H, real_batch_size, MULTI_PROCESSOR_COUNT, runs)
 
-    tilelang_fused_chunk_gdr_fwd_kernel = tilelang_fused_chunk_gdr_fwd(
+    # The scheduler models one block per sequence and value head.
+    if is_varlen and block_DV == V and 2 <= real_batch_size <= 32:
+        chunk_offsets, reordered = scan_offsets(chunk_offsets, chunk_counts, H)
+
+    kernels = _scan_kernels(
         H,
         Hg,
         K,
@@ -778,13 +805,14 @@ def fused_gdr_fwd(
         store_h=output_h,
         store_o=output_o,
         is_varlen=is_varlen,
+        can_reorder=is_varlen and block_DV == V,
         is_cp=is_cp,
         state_v_first=state_v_first,
         block_DV=block_DV,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_fwd),
     )
-    tilelang_fused_chunk_gdr_fwd_kernel(
+    kernels[reordered](
         q,
         k,
         v,

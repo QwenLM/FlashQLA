@@ -9,7 +9,7 @@ import tilelang.language as T
 
 from flash_qla.utils import compute_version, is_ppu, prepare_chunk_indices
 
-from .utils import should_enable_aiu
+from .utils import prefetch_scan_counts, prepare_scan_layout, should_enable_aiu
 
 
 @tilelang.jit(
@@ -334,6 +334,15 @@ def kkt_solve(
         is_varlen = False
     else:
         chunk_indices = prepare_chunk_indices(cu_seqlens, chunk_size)
+        # Resolve offsets before the solve so the CPU can schedule scans
+        # while the solve runs on the PPU.
+        if (
+            2 <= cu_seqlens.numel() - 1 <= 32
+            and not torch.cuda.is_current_stream_capturing()
+        ):
+            offsets, _, counts = prepare_scan_layout(cu_seqlens, chunk_size)
+            if not counts:
+                prefetch_scan_counts(offsets)
         seqlen_dtype = cu_seqlens.dtype
         is_varlen = True
 

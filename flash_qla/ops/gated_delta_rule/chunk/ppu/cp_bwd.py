@@ -5,9 +5,7 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from flash_qla.utils import prepare_chunk_offsets
-
-from .utils import should_enable_aiu
+from .utils import prepare_scan_layout, should_enable_aiu
 
 
 @tilelang.jit(
@@ -216,7 +214,7 @@ def fused_gdr_dh(
     else:
         assert batch_size == 1
         real_batch_size = len(cu_seqlens) - 1
-        chunk_offsets, num_chunks = prepare_chunk_offsets(cu_seqlens, chunk_size)
+        chunk_offsets, num_chunks, _ = prepare_scan_layout(cu_seqlens, chunk_size)
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
     if num_warmup_chunks is None:
         num_warmup_chunks = torch.empty(

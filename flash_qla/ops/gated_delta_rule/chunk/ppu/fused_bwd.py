@@ -22,9 +22,7 @@ import torch
 import tilelang
 import tilelang.language as T
 
-from flash_qla.utils import prepare_chunk_offsets
-
-from .utils import should_enable_aiu
+from .utils import prepare_scan_layout, scan_kernels, scan_offsets, should_enable_aiu
 
 @tilelang.jit(
     pass_configs={
@@ -56,8 +54,10 @@ def tilelang_fused_chunk_gdr_bwd(
     state_v_first,
     enable_aiu=False,
     store_dh0=True,
+    reordered=False,
 ):
     batch_size = T.dynamic("batch_size")
+    num_offsets = (H + 1) * batch_size + 1 if reordered else batch_size + 1
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
@@ -111,7 +111,7 @@ def tilelang_fused_chunk_gdr_bwd(
         b: T.Tensor(b_shape, dtype=b_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
-        chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
+        chunk_offsets: T.Tensor([num_offsets], dtype=seqlen_dtype),
         dq: T.Tensor(v_shape, dtype=qkva_dtype),
         dk: T.Tensor(v_shape, dtype=qkva_dtype),
         dv: T.Tensor(v_shape, dtype=qkva_dtype),
@@ -120,7 +120,11 @@ def tilelang_fused_chunk_gdr_bwd(
         dh0: T.Tensor(h0_shape, dtype=accum_dtype),
     ):
         with T.Kernel(batch_size * H, threads=512 if enable_aiu else 256) as (bbh,):  # TEST_SAVE
-            bb, bh = bbh // H, bbh % H
+            if reordered:
+                work = T.cast(chunk_offsets[batch_size + 1 + bbh], "int32")
+                bb, bh = work // H, work % H
+            else:
+                bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
             batch_idx = T.alloc_var("int32")
@@ -1004,6 +1008,10 @@ def tilelang_fused_chunk_gdr_bwd(
         )
     return tilelang_fused_chunk_gdr_bwd_kernel
 
+
+_scan_kernels = scan_kernels(tilelang_fused_chunk_gdr_bwd)
+
+
 def fused_gdr_bwd(
     q: torch.Tensor,
     k: torch.Tensor,
@@ -1026,6 +1034,7 @@ def fused_gdr_bwd(
     assert K == V == 128
     assert chunk_size == 64
 
+    reordered = False
     if cu_seqlens is None:
         real_batch_size = batch_size
         cu_seqlens = torch.empty((batch_size + 1), dtype=torch.int32, device=k.device)
@@ -1035,8 +1044,10 @@ def fused_gdr_bwd(
         is_varlen = False
     else:
         real_batch_size = len(cu_seqlens) - 1
-        chunk_offsets, _ = prepare_chunk_offsets(cu_seqlens, chunk_size)
+        chunk_offsets, _, counts = prepare_scan_layout(cu_seqlens, chunk_size)
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
+        if 2 <= real_batch_size <= 32:
+            chunk_offsets, reordered = scan_offsets(chunk_offsets, counts, H)
         is_varlen = True
 
     use_dht = dht is not None
@@ -1055,7 +1066,7 @@ def fused_gdr_bwd(
     db = torch.empty_like(b)
     dh0 = torch.empty_like(dht) if output_dh0 else None
 
-    tilelang_fused_chunk_gdr_bwd_kernel = tilelang_fused_chunk_gdr_bwd(
+    kernels = _scan_kernels(
         H,
         Hg,
         K,
@@ -1070,13 +1081,14 @@ def fused_gdr_bwd(
         seqlen_dtype=cu_seqlens.dtype,
         accum_dtype="float32",
         is_varlen=is_varlen,
+        can_reorder=is_varlen,
         use_dht=use_dht,
         store_dh0=output_dh0,
         state_v_first=state_v_first,
         # Enable AIU by default on the native 890P backend; apply per-config gating.
         enable_aiu=should_enable_aiu(tilelang_fused_chunk_gdr_bwd),
     )
-    tilelang_fused_chunk_gdr_bwd_kernel(
+    kernels[reordered](
         do,
         dht,
         q,

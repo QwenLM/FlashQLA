@@ -7,9 +7,7 @@ import tilelang.language as T
 from tilelang.layout import make_ppu_swizzled_layout
 from tilelang.ppu.intrinsics.macro.mma_macro_generator import PPUTensorCoreIntrinEmitter
 
-from flash_qla.utils import prepare_chunk_offsets
-
-from .utils import should_enable_aiu
+from .utils import prepare_scan_layout, scan_kernels, scan_offsets, should_enable_aiu
 
 
 @tilelang.jit(
@@ -39,11 +37,13 @@ def tilelang_prepare_h(
     is_cp,
     state_v_first,
     enable_aiu=False,
+    reordered=False,
 ):
     assert enable_aiu, "PPU prepare_h intrinsic path requires AIU copy (arch >= ppu0015)"
     assert qkva_dtype in (torch.float16, torch.bfloat16), "intrinsic path requires fp16/bf16"
 
     batch_size = T.dynamic("batch_size")
+    num_offsets = (H + 1) * batch_size + 1 if reordered else batch_size + 1
     num_tokens = T.dynamic("num_tokens")
     num_chunks = T.dynamic("num_chunks")
     block_S = chunk_size
@@ -155,14 +155,18 @@ def tilelang_prepare_h(
         b: T.Tensor(b_shape, dtype=b_dtype),
         h0: T.Tensor(h0_shape, dtype=h0_dtype),
         cu_seqlens: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
-        chunk_offsets: T.Tensor([batch_size + 1], dtype=seqlen_dtype),
+        chunk_offsets: T.Tensor([num_offsets], dtype=seqlen_dtype),
         num_warmup_chunks: T.Tensor([batch_size, H], dtype=seqlen_dtype),
         h: T.Tensor(h_shape, dtype=h_dtype),
         ht: T.Tensor(ht_shape, dtype=ht_dtype),
         mt: T.Tensor(m_shape, dtype=ht_dtype),
     ):
         with T.Kernel(batch_size * H, threads=512) as (bbh,):
-            bb, bh = bbh // H, bbh % H
+            if reordered:
+                work = T.cast(chunk_offsets[batch_size + 1 + bbh], "int32")
+                bb, bh = work // H, work % H
+            else:
+                bb, bh = bbh // H, bbh % H
             bhg = bh // (H // Hg)
 
             batch_idx = T.alloc_var("int32")
@@ -597,6 +601,9 @@ def tilelang_prepare_h(
     )
 
 
+_scan_kernels = scan_kernels(tilelang_prepare_h)
+
+
 def fused_gdr_h(
     k: torch.Tensor,
     v: torch.Tensor,
@@ -620,6 +627,7 @@ def fused_gdr_h(
     output_final_state = output_final_state or False
     output_h = output_h or False
 
+    reordered = False
     if cu_seqlens is None:
         assert num_warmup_chunks is None
         real_batch_size = batch_size
@@ -632,8 +640,10 @@ def fused_gdr_h(
         is_cp = False
     else:
         real_batch_size = len(cu_seqlens) - 1
-        chunk_offsets, num_chunks = prepare_chunk_offsets(cu_seqlens, chunk_size)
+        chunk_offsets, num_chunks, counts = prepare_scan_layout(cu_seqlens, chunk_size)
         chunk_offsets = chunk_offsets.to(cu_seqlens.dtype)
+        if output_h and num_warmup_chunks is None and 2 <= real_batch_size <= 32:
+            chunk_offsets, reordered = scan_offsets(chunk_offsets, counts, H)
         num_chunks = num_chunks if output_h else 0
         is_varlen = True
         if num_warmup_chunks is None:
@@ -672,7 +682,7 @@ def fused_gdr_h(
         (real_batch_size, H, K, K), dtype=ht_dtype, device=k.device
     )
 
-    tilelang_prepare_h_kernel = tilelang_prepare_h(
+    kernels = _scan_kernels(
         H,
         Hg,
         K,
@@ -690,11 +700,12 @@ def fused_gdr_h(
         store_final_state=output_final_state,
         store_h=output_h,
         is_varlen=is_varlen,
+        can_reorder=is_varlen and output_h and not is_cp,
         is_cp=is_cp,
         state_v_first=state_v_first,
         enable_aiu=should_enable_aiu(tilelang_prepare_h),
     )
-    tilelang_prepare_h_kernel(
+    kernels[reordered](
         k,
         v,
         a,
