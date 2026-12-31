@@ -18,6 +18,7 @@ from flash_qla.utils import prepare_chunk_indices
 @tilelang.jit(
     pass_configs={
         tilelang.PassConfigKey.TL_ENABLE_FAST_MATH: True,
+        tilelang.PassConfigKey.TL_DISABLE_THREAD_STORAGE_SYNC: True,
     },
 )
 def tilelang_kkt_solve(
@@ -46,92 +47,221 @@ def tilelang_kkt_solve(
     b_shape = (data_batch_size, num_tokens, H)
 
     @T.macro
-    def merge_inverse_blocks(a_shared, block_N):
-        # [D0, 0; L10, D1]^-1 has X10 = -X11 @ L10 @ X00.
-        # Diagonal blocks in a_shared already contain X00 and X11.
+    def merge_inverse_blocks_8(a_shared):
+        # [D0, 0; L10, D1]^-1 has X10 = -X11 @ L10 @ X00 for 8x8 diagonal blocks.
         thread_idx = T.get_thread_binding()
         lane_idx = thread_idx % 32
         warp_idx = thread_idx // 32
-        block_idx = warp_idx if block_N < 32 else 0
-        row_offset = 0 if block_N < 32 else warp_idx * 16
+        block_idx = warp_idx
 
-        a_local = T.alloc_local((block_N // 2,), dtype="float16")
-        b_local = T.alloc_local((block_N * block_N // 32,), dtype="float16")
-        c_local = T.alloc_local((block_N // 2,), dtype=accum_dtype)
+        a_local = T.alloc_local((4,), dtype="float16")
+        b_local = T.alloc_local((2,), dtype="float16")
+        c_local = T.alloc_local((4,), dtype=accum_dtype)
 
-        # One warp per 8/16 block pair; two warps split a 32x32 result's rows.
-        if thread_idx < (block_S // (2 * block_N) if block_N < 32 else 2) * 32:
-            # Load X11 in the MMA A-operand lane/register layout.
-            # For block_N=8, duplicate rows to fill the m16n8k8 instruction.
-            for j_v in T.unroll(block_N // 2):
-                j_s = (lane_idx // 4 + 8 * (j_v % 4 // 2)) % min(block_N, 16)
-                j_t = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 4 % 2) + 16 * (j_v // 8)
+        if thread_idx < (block_S // 16) * 32:
+            for j_v in T.unroll(4):
+                j_s = (lane_idx // 4 + 8 * (j_v % 4 // 2)) % 8
+                j_t = lane_idx % 4 * 2 + j_v % 2
                 a_local[j_v] = a_shared[
-                    (2 * block_idx + 1) * block_N + row_offset + j_s,
-                    (2 * block_idx + 1) * block_N + j_t,
+                    (2 * block_idx + 1) * 8 + j_s,
+                    (2 * block_idx + 1) * 8 + j_t,
+                ]
+            for j_v in T.unroll(2):
+                j_s = lane_idx % 4 * 2 + j_v
+                j_t = lane_idx // 4
+                b_local[j_v] = a_shared[
+                    (2 * block_idx + 1) * 8 + j_s,
+                    2 * block_idx * 8 + j_t,
                 ]
 
-            # Load L10 in the MMA B-operand lane/register layout.
-            for j_n in T.unroll(block_N // 8):
-                for k_r in T.unroll(max(block_N // 16, 1)):
-                    for j_v in T.unroll(2 if block_N == 8 else 4):
-                        j_s = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 2) + k_r * 16
-                        j_t = lane_idx // 4 + j_n * 8
-                        b_local[j_n * (block_N // 4) + k_r * 4 + j_v] = a_shared[
-                            (2 * block_idx + 1) * block_N + j_s,
-                            2 * block_idx * block_N + j_t,
-                        ]
+            T.clear(c_local)
+            T.ptx_mma(
+                "float32", "m16n8k8",
+                "row", "col", "fp16", "fp16", "fp32",
+                a_local.data, 0,
+                b_local.data, 0,
+                c_local.data, 0, T.bool(False),
+            )
+
+            for j_v in T.unroll(4):
+                a_local[j_v] = -c_local[j_v]
+            for j_v in T.unroll(2):
+                j_s = lane_idx % 4 * 2 + j_v
+                j_t = lane_idx // 4
+                b_local[j_v] = a_shared[
+                    2 * block_idx * 8 + j_s,
+                    2 * block_idx * 8 + j_t,
+                ]
+
+            T.clear(c_local)
+            T.ptx_mma(
+                "float32", "m16n8k8",
+                "row", "col", "fp16", "fp16", "fp32",
+                a_local.data, 0,
+                b_local.data, 0,
+                c_local.data, 0, T.bool(False),
+            )
+
+        T.sync_threads()
+        if thread_idx < (block_S // 16) * 32:
+            for j_v in T.unroll(4):
+                j_s = lane_idx // 4 + 8 * (j_v % 4 // 2)
+                j_t = lane_idx % 4 * 2 + j_v % 2
+                if j_s < 8:
+                    a_shared[
+                        (2 * block_idx + 1) * 8 + j_s,
+                        2 * block_idx * 8 + j_t,
+                    ] = c_local[j_v]
+        T.sync_threads()
+
+    @T.macro
+    def merge_inverse_blocks_16(a_shared):
+        # 16x16 merge using warp-level ldmatrix.x4 / ldmatrix.x4.trans on FP16 workspace.
+        thread_idx = T.get_thread_binding()
+        lane_idx = thread_idx % 32
+        warp_idx = thread_idx // 32
+        block_idx = warp_idx
+
+        a_local = T.alloc_local((8,), dtype="float16")
+        b_local = T.alloc_local((8,), dtype="float16")
+        c_local = T.alloc_local((8,), dtype=accum_dtype)
+
+        if thread_idx < (block_S // 32) * 32:
+            r_off = lane_idx % 16
+            c_off = (lane_idx // 16) * 8
+            # Load 16x16 X11 (row-major) and L10 (col-major via trans) in 2 ldmatrix ops.
+            T.ptx_ldmatrix(
+                0, 4,
+                T.access_ptr(a_shared[(2 * block_idx + 1) * 16 + r_off, (2 * block_idx + 1) * 16 + c_off], "r"),
+                T.access_ptr(a_local[0], "w"),
+            )
+            T.ptx_ldmatrix(
+                1, 4,
+                T.access_ptr(a_shared[(2 * block_idx + 1) * 16 + r_off, 2 * block_idx * 16 + c_off], "r"),
+                T.access_ptr(b_local[0], "w"),
+            )
 
             # First product: X11 @ L10.
             T.clear(c_local)
-            for j_n in T.unroll(block_N // 8):
-                for k_r in T.unroll(max(block_N // 16, 1)):
-                    T.ptx_mma(
-                        "float32", "m16n8k8" if block_N == 8 else "m16n8k16",
-                        "row", "col", "fp16", "fp16", "fp32",
-                        a_local.data, k_r * 8,
-                        b_local.data, j_n * (block_N // 4) + k_r * 4,
-                        c_local.data, j_n * 4, T.bool(False),
-                    )
+            for j_n in T.unroll(2):
+                T.ptx_mma(
+                    "float32", "m16n8k16",
+                    "row", "col", "fp16", "fp16", "fp32",
+                    a_local.data, 0,
+                    b_local.data, j_n * 4,
+                    c_local.data, j_n * 4, T.bool(False),
+                )
 
-            # The accumulator layout also matches the next A operand.
-            # Negate/cast in registers, without a shared-memory intermediate.
-            for j_v in T.unroll(block_N // 2):
+            # Negate/cast in registers; load 16x16 X00 via ldmatrix.x4.trans.
+            for j_v in T.unroll(8):
                 a_local[j_v] = -c_local[j_v]
-            for j_n in T.unroll(block_N // 8):
-                for k_r in T.unroll(max(block_N // 16, 1)):
-                    for j_v in T.unroll(2 if block_N == 8 else 4):
-                        j_s = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 2) + k_r * 16
-                        j_t = lane_idx // 4 + j_n * 8
-                        b_local[j_n * (block_N // 4) + k_r * 4 + j_v] = a_shared[
-                            2 * block_idx * block_N + j_s,
-                            2 * block_idx * block_N + j_t,
-                        ]
+            T.ptx_ldmatrix(
+                1, 4,
+                T.access_ptr(a_shared[2 * block_idx * 16 + r_off, 2 * block_idx * 16 + c_off], "r"),
+                T.access_ptr(b_local[0], "w"),
+            )
 
             # Second product: -(X11 @ L10) @ X00.
             T.clear(c_local)
-            for j_n in T.unroll(block_N // 8):
-                for k_r in T.unroll(max(block_N // 16, 1)):
+            for j_n in T.unroll(2):
+                T.ptx_mma(
+                    "float32", "m16n8k16",
+                    "row", "col", "fp16", "fp16", "fp32",
+                    a_local.data, 0,
+                    b_local.data, j_n * 4,
+                    c_local.data, j_n * 4, T.bool(False),
+                )
+
+        T.sync_threads()
+        if thread_idx < (block_S // 32) * 32:
+            for j_v in T.unroll(8):
+                j_s = lane_idx // 4 + 8 * (j_v % 4 // 2)
+                j_t = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 4)
+                a_shared[
+                    (2 * block_idx + 1) * 16 + j_s,
+                    2 * block_idx * 16 + j_t,
+                ] = c_local[j_v]
+        T.sync_threads()
+
+    @T.macro
+    def merge_inverse_blocks_32(a_shared):
+        # 4-warp 2x2 tiled 32x32 merge using ldmatrix.x4 on FP16 workspace.
+        # Uses the unused upper-right quadrant a_shared[0:32, 32:64] as scratch
+        # for T = -(X11 @ L10), keeping all 4 warps active with only 8+8+8 local regs.
+        thread_idx = T.get_thread_binding()
+        lane_idx = thread_idx % 32
+        warp_idx = thread_idx // 32
+        m_tile = warp_idx // 2
+        n_tile = warp_idx % 2
+        row_off = m_tile * 16
+        col_off = n_tile * 16
+        r_off = lane_idx % 16
+        c_off = (lane_idx // 16) * 8
+
+        a_local = T.alloc_local((8,), dtype="float16")
+        b_local = T.alloc_local((8,), dtype="float16")
+        c_local = T.alloc_local((8,), dtype=accum_dtype)
+
+        # Step 1: T[row_off:+16, col_off:+16] = -(X11[row_off:+16, :] @ L10[:, col_off:+16]).
+        # X11 is lower-triangular: for m_tile == 0, X11[0:16, 16:32] == 0 so k_r=1 is skipped.
+        T.clear(c_local)
+        for k_r in T.unroll(2):
+            if k_r == 0 or m_tile == 1:
+                T.ptx_ldmatrix(
+                    0, 4,
+                    T.access_ptr(a_shared[32 + row_off + r_off, 32 + k_r * 16 + c_off], "r"),
+                    T.access_ptr(a_local[0], "w"),
+                )
+                T.ptx_ldmatrix(
+                    1, 4,
+                    T.access_ptr(a_shared[32 + k_r * 16 + r_off, col_off + c_off], "r"),
+                    T.access_ptr(b_local[0], "w"),
+                )
+                for j_n in T.unroll(2):
                     T.ptx_mma(
-                        "float32", "m16n8k8" if block_N == 8 else "m16n8k16",
+                        "float32", "m16n8k16",
                         "row", "col", "fp16", "fp16", "fp32",
-                        a_local.data, k_r * 8,
-                        b_local.data, j_n * (block_N // 4) + k_r * 4,
+                        a_local.data, 0,
+                        b_local.data, j_n * 4,
                         c_local.data, j_n * 4, T.bool(False),
                     )
 
-        # All warps join both barriers: finish old reads before overwriting L10,
-        # then publish X10 to the next merge and the final cooperative store.
+        # Store T = -(X11 @ L10) into unused upper-right a_shared[0:32, 32:64].
+        for j_v in T.unroll(8):
+            j_s = lane_idx // 4 + 8 * (j_v % 4 // 2)
+            j_t = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 4)
+            a_shared[row_off + j_s, 32 + col_off + j_t] = -c_local[j_v]
         T.sync_threads()
-        if thread_idx < (block_S // (2 * block_N) if block_N < 32 else 2) * 32:
-            for j_v in T.unroll(block_N // 2):
-                j_s = lane_idx // 4 + 8 * (j_v % 4 // 2)
-                j_t = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 4)
-                if j_s < block_N:
-                    a_shared[
-                        (2 * block_idx + 1) * block_N + row_offset + j_s,
-                        2 * block_idx * block_N + j_t,
-                    ] = c_local[j_v]
+
+        # Step 2: X10[row_off:+16, col_off:+16] = T[row_off:+16, :] @ X00[:, col_off:+16].
+        # X00 is lower-triangular: for n_tile == 1, X00[0:16, 16:32] == 0 so k_r=0 is skipped.
+        T.clear(c_local)
+        for k_r in T.unroll(2):
+            if k_r == 1 or n_tile == 0:
+                T.ptx_ldmatrix(
+                    0, 4,
+                    T.access_ptr(a_shared[row_off + r_off, 32 + k_r * 16 + c_off], "r"),
+                    T.access_ptr(a_local[0], "w"),
+                )
+                T.ptx_ldmatrix(
+                    1, 4,
+                    T.access_ptr(a_shared[k_r * 16 + r_off, col_off + c_off], "r"),
+                    T.access_ptr(b_local[0], "w"),
+                )
+                for j_n in T.unroll(2):
+                    T.ptx_mma(
+                        "float32", "m16n8k16",
+                        "row", "col", "fp16", "fp16", "fp32",
+                        a_local.data, 0,
+                        b_local.data, j_n * 4,
+                        c_local.data, j_n * 4, T.bool(False),
+                    )
+
+        # Write X10 directly into a_shared[32:64, 0:32] (disjoint from T and X00).
+        for j_v in T.unroll(8):
+            j_s = lane_idx // 4 + 8 * (j_v % 4 // 2)
+            j_t = lane_idx % 4 * 2 + j_v % 2 + 8 * (j_v // 4)
+            a_shared[32 + row_off + j_s, col_off + j_t] = c_local[j_v]
         T.sync_threads()
 
     @T.macro
@@ -155,7 +285,8 @@ def tilelang_kkt_solve(
         b_shared = T.alloc_shared((block_S,), dtype=accum_dtype)
         a_fragment = T.alloc_fragment((block_S, block_S), dtype=accum_dtype)
         a_output = T.alloc_fragment((block_S, block_S), dtype=qkva_dtype)
-        a_shared = T.alloc_shared((block_S, block_S + 4), dtype=accum_dtype)
+        # FP16 workspace (+8 cols = 16B-aligned stride required by ldmatrix.x4).
+        a_shared = T.alloc_shared((block_S, block_S + 8), dtype="float16")
         a8i_row = T.alloc_local((8,), dtype=accum_dtype)
         a8i_scale = T.alloc_local((1,), dtype=accum_dtype)
 
@@ -185,6 +316,7 @@ def tilelang_kkt_solve(
         # Gram matrix: K @ K^T, with FP32 accumulation.
         if right <= seq_end_idx:
             T.ptx_wait_group(0)
+        T.sync_threads()
         T.gemm(k_shared, k_shared, a_fragment, transpose_B=True, clear_accum=True)
 
         # A = I + StrictLower(diag(beta) @ K @ K^T).
@@ -193,6 +325,9 @@ def tilelang_kkt_solve(
                 j_s > j_t, a_fragment[j_s, j_t] * b_shared[j_s],
                 T.if_then_else(j_s == j_t, 1, 0),
             )
+        # Ensure all warps finish reading k_shared in T.gemm before writing
+        # a_shared (which StorageRewrite aliases with k_shared).
+        T.sync_threads()
         for j_s, j_t in T.Parallel(block_S, block_S):
             a_shared[j_s, j_t] = a_fragment[j_s, j_t]
         T.sync_threads()
@@ -216,14 +351,17 @@ def tilelang_kkt_solve(
         T.sync_threads()
 
         # Hierarchical inverse: 8 -> 16 -> 32 [-> 64].
-        merge_inverse_blocks(a_shared, 8)
-        merge_inverse_blocks(a_shared, 16)
+        merge_inverse_blocks_8(a_shared)
+        merge_inverse_blocks_16(a_shared)
         if block_S == 64:
-            merge_inverse_blocks(a_shared, 32)
+            merge_inverse_blocks_32(a_shared)
 
-        # Save A in the original layout and input dtype; mask tail rows.
+        # Save A in the original layout and input dtype; zero upper triangle
+        # (clears the 32x32 scratch in a_shared[0:32, 32:64]) and mask tail rows.
         for j_s, j_t in T.Parallel(block_S, block_S):
-            a_output[j_s, j_t] = a_shared[j_s, j_t]
+            a_output[j_s, j_t] = T.if_then_else(
+                j_s >= j_t, a_shared[j_s, j_t], 0
+            )
         for j_s, j_t in T.Parallel(block_S, block_S):
             if left + j_s < seq_end_idx:
                 a[bb, left + j_s, bh, j_t] = a_output[j_s, j_t]
