@@ -86,7 +86,10 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
     H, cmax = int(num_v_heads), max(chunks)
     if warmup_per_head is None:
         if g is not None:
-            avg_per_head = copy_to_host(g.detach().float().mean(dim=1).reshape(-1)).tolist()
+            gate = g.detach().float()
+            if gate.ndim > 1:
+                gate = gate.mean(dim=tuple(range(gate.ndim - 1)))
+            avg_per_head = copy_to_host(gate.reshape(-1)).tolist()
             warmup_per_head = warmup_from_gate_avg(avg_per_head, chunk)
         else:
             warmup_per_head = [math.inf] * H
@@ -98,7 +101,8 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
     base_t = predict(coefs, base_feat, is_train=is_train, baseline=True)
 
     if candidates is not None:
-        cands, budget = sorted(set(candidates)), len(candidates)
+        cands = sorted(set(candidates))
+        budget = len(cands)
     else:
         cands, budget = wave_candidates(chunks, H, P, min_S), max(1, max_evals)
 
@@ -118,7 +122,8 @@ def decide(cu_seqlens=None, seq_lens=None, num_chunks=None, num_v_heads=None,
     if best_feat is None:
         use_cp, best_lcp = False, None
     else:
-        use_cp, best_lcp = best_t < base_t * (1.0 - margin), int(best_feat.S)
+        best_lcp = int(best_feat.S)
+        use_cp = base_t > 0.0 and best_t < base_t * (1.0 - margin)
     lcp = best_lcp if use_cp else None
 
     if not debug:

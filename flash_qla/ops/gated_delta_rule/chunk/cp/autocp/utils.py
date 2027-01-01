@@ -53,7 +53,10 @@ COEF_COLUMNS = ("a", "b", "c")
 def predict_kernel(coefs: dict, feat: "StructFeatures", kernel: str) -> float:
     row = launch_config(coefs["backend"], kernel, feat.shape).row
     k = coefs["kernels"][row]
-    return k["a"] * feat.depth[kernel] + k["b"] * feat.u + k["c"]
+    # Shipped coefficient tables may still carry a negative fitted intercept.
+    # A negative kernel latency would invert decide()'s margin comparison and
+    # let CP-only overhead kernels subsidize enabling CP, so clamp physically.
+    return max(0.0, k["a"] * feat.depth[kernel] + k["b"] * feat.u + k["c"])
 
 
 class AutocpInfo(UserWarning):
